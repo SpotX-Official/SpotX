@@ -3597,7 +3597,8 @@ function Get-Arm64CbzW8TargetRva {
 function New-Arm64BranchBytes {
     param(
         [int64]$InstructionRva,
-        [int64]$TargetRva
+        [int64]$TargetRva,
+        [switch]$Link
     )
 
     $displacement = $TargetRva - $InstructionRva
@@ -3605,7 +3606,8 @@ function New-Arm64BranchBytes {
         throw 'ARM64 branch target is out of range or unaligned'
     }
     $immediate = ([int64]($displacement / 4)) -band 0x03FFFFFF
-    return [BitConverter]::GetBytes([uint32]([uint32]0x14000000 -bor [uint32]$immediate))
+    $opcode = if ($Link) { 0x94000000L } else { 0x14000000L }
+    return [BitConverter]::GetBytes([uint32]($opcode -bor $immediate))
 }
 
 function Get-BinaryPatchFunctionRange {
@@ -4683,8 +4685,9 @@ function Invoke-VerifiedBinaryPatch {
             if ($missingProperties.Count -ne 0 -or $location.Architecture -ne $peInfo.Architecture) {
                 throw "Unexpected $PatchName locator result"
             }
+            $append = $location.PatchOffset -eq $bytes.Length -and $location.State -eq 'Original' -and $null -eq $location.OriginalBytes
             if ($null -eq $location.PatchedBytes -or $location.PatchedBytes.Length -eq 0 -or
-                $location.PatchOffset -lt 0 -or $location.PatchOffset + $location.PatchedBytes.Length -gt $bytes.Length) {
+                $location.PatchOffset -lt 0 -or (!$append -and $location.PatchOffset + $location.PatchedBytes.Length -gt $bytes.Length)) {
                 throw "$PatchName patch range is invalid"
             }
             if ($DescribeLocation) {
@@ -4696,10 +4699,10 @@ function Invoke-VerifiedBinaryPatch {
                     throw "Unexpected $PatchName patched state"
                 }
             }
-            elseif ($location.State -ne 'Original' -or
+            elseif (!$append -and ($location.State -ne 'Original' -or
                 $null -eq $location.OriginalBytes -or $location.OriginalBytes.Length -eq 0 -or
                 $location.OriginalBytes.Length -ne $location.PatchedBytes.Length -or
-                -not [BinaryScannerV5]::MatchBytes($bytes, [int]$location.PatchOffset, $location.OriginalBytes)) {
+                -not [BinaryScannerV5]::MatchBytes($bytes, [int]$location.PatchOffset, $location.OriginalBytes))) {
                 throw "Unexpected $PatchName patch state"
             }
             if ($location.PatchOffset -lt $previousEnd) { throw "$PatchName patch locations overlap" }
@@ -4711,17 +4714,16 @@ function Invoke-VerifiedBinaryPatch {
             return $true
         }
 
-        $patchedFileBytes = [byte[]]$bytes.Clone()
+        $patchedFileBytes = [byte[]]::new([Math]::Max([long]$bytes.Length, $previousEnd))
+        [Buffer]::BlockCopy($bytes, 0, $patchedFileBytes, 0, $bytes.Length)
         foreach ($location in $locations) {
-            for ($i = 0; $i -lt $location.PatchedBytes.Length; $i++) {
-                $patchedFileBytes[[int]$location.PatchOffset + $i] = $location.PatchedBytes[$i]
-            }
+            [Buffer]::BlockCopy([byte[]]$location.PatchedBytes, 0, $patchedFileBytes, [int]$location.PatchOffset, $location.PatchedBytes.Length)
         }
 
         try {
             [System.IO.File]::WriteAllBytes($FilePath, $patchedFileBytes)
             $writtenBytes = [System.IO.File]::ReadAllBytes($FilePath)
-            if ($writtenBytes.Length -ne $bytes.Length) {
+            if ($writtenBytes.Length -ne $patchedFileBytes.Length) {
                 throw "$PatchName patch changed file length"
             }
             if (-not [BinaryScannerV5]::MatchBytes($writtenBytes, 0, $patchedFileBytes)) {
@@ -4749,6 +4751,10 @@ function Invoke-VerifiedBinaryPatch {
 
         foreach ($location in $locations) {
             $locationName = if ($location.PatchName) { $location.PatchName } else { $PatchName }
+            if ($location.PatchOffset -eq $bytes.Length) {
+                Write-Verbose ("{0} patched at offset 0x{1:X} with {2} bytes" -f $locationName, $location.PatchOffset, $location.PatchedBytes.Length)
+                continue
+            }
             Write-Verbose ("{0} patched at offset 0x{1:X} with {2}" -f
                 $locationName,
                 $location.PatchOffset,
@@ -5492,6 +5498,116 @@ function Find-InlineCrossfadePatchLocations {
     $readers
 }
 
+function Find-ListPlayerCrossfadePatchLocations {
+    param([byte[]]$Bytes, $PeInfo)
+
+    $arm = $PeInfo.Architecture -eq 'ARM64'
+    if ($arm) {
+        $section, $sectionRva, $sectionSize = 0x248F400, 0x24C4000, 0x200
+        $runtimeTable, $tableSize, $tablePadding = 0x232A200, 0x100E90, 24
+        $pages = 0xAC,0xC4,0xE4,0x120,0x151,0x1AC
+        $expected = '1048e9c0b27b9ea7cd02fef81a134da6991fe6ad485f4b970462fe3184f306ad','5b3fe0cb44c8e27374113d1fd9ebbdbeac2e37fec5296b379a14d400f172b6e4'
+        $enable = 0xAC4738,0xE433F4
+        $enabledBytes = [BitConverter]::GetBytes(0x52800020)
+        $context, $pair, $register, $endpoint = 0xC42788,0xC427D0,0xC42714,0xC4C56C
+        $pairEntry, $registerEntry, $endpointEntry = 104,216,252
+        $payload = 'gCcA+QABH9YJwEs5Pw0AcYECAFQAYAGRCShBqT+RAPEBAgBUX5EA8cMBAFQJAED5iQEAtAqw/7BK4QaRKwFA+UwBQPl/AQzrwQAAVCthQPhMYUD4fwEM6+AXnxrAA1/W4AMfKsADX9b9e76p/QMAkdUCALTl//+XgAIANOADFari//+XIAIANOADE6rhAxWqSBq1l6ABADaAJ0D5CABA+eFDAJEIbUD5AAE/1gkgQDnJAAA0CQBA+T8BAPFtAABU4AMfKgMAABTgAxOqDRq1l/17wqjAA1/W/Xu/qf0DAJEAAT/W4AMTqmgCQPkIzUD5AAE/1v17wajAA1/W/Xu9qf0DAJEfAQDxbQUAVImuQPkpBQC14AMUqsD//5fABAA0iRJA+YkE+LeKwkA5CgEANIoWQPlKAQnr5gMAVMQDAFTLAkD5fwVK62wDAFQJAwC0ygJA+UoBCqvmAgBUSgEJq6YCAFSrA0D5bAVA+U08/5CtgTORnwEN6+EBAFRroUH5awVA+WwBQPlrCUD56hcA+eqjAJHsKwGp6xMA+eBDAJGBYgHRPSOel2AAADfoAx+qAgAAFMgCQPmIYgD5/XvDqMADX9Y='
+    } else {
+        $section, $sectionRva, $sectionSize = 0x29A4400, 0x29D9000, 0x141200
+        $runtimeTable, $tableSize, $tablePadding = 0x21FB8B0, 0x140E98, 0
+        $pages = 0xAA,0xC3,0xC4,0xE4,0x124,0x154
+        $expected = '71227e016d635b0f482f495737fddc7b2cc16407577f6e03156c129a23434a4b','efd96d9a4f59fab562bd3736f3dada4f7228c350b4fbe28ce28caa90002aed61'
+        $enable = 0xE47C4E,0xAA2FEF
+        $enabledBytes = [byte[]](0xB0,1,0x90,0x90,0x90)
+        $context, $pair, $register, $endpoint = 0xC386D6,0xC3872F,0xC38673,0xC44086
+        $pairEntry, $registerEntry, $endpointEntry = 73,194,221
+        $payload = 'SImNsAAAAP+gAAEAAEiDeRAkdTJIg3kYJHIrSIsJSIXJdCNIuHNwb3RpZnk6SDkBdRSBeQh0cmFjdQtmgXkMazp1A7ABwzPAw0iD7DhIhdt0Y4C/8AIAAAN1WkiNT1joqf///4TAdE2Au/ACAAADdURIjUtY6JP///+EwHQ3SIvPSIvT6OeShv6EwHQoSIuNsAAAAEiLAUiNVCQg/5DYAAAAgHgIAHQNSIM4AH4HM8BIg8Q4w0iLz+gfkob+SIPEOMNIg+wo/5D4AQAASIvLSIsB/5CYAQAASIPEKMNIg+xISIXAD46FAAAASIO/WAEAAAB1e0iLz+gR////hMB0b0iLTyBIhcl4ZoB/MAB0E0iLRyhIK8FwV3hVSNHoSDsGfE1Ihcl0REiLBkgDwHBASAPBcDtIiUQkOEmLVCQISIsCSIlEJCBIjUQkOEiJRCQoSItCEEiJRCQwSI1MJCBIjVeo6Am1Jv6EwHUEM8DrA0iLBkiJh8AAAABIg8RIwwAAAQQBAARiAAABBAEABEIAAAEEAQAEggAA'
+    }
+    $sourceEnd = $section - 128
+    $repeat = $Bytes.Length -eq $section + $sectionSize
+    if (!$repeat -and $Bytes.Length -notin $sourceEnd, $section) { throw "Unknown $($PeInfo.Architecture) ListPlayer layout" }
+
+    # Check the PE headers, affected player functions and original exception table together
+    $proof = [IO.MemoryStream]::new()
+    try {
+        $proof.Write($Bytes, 0, 0x190)
+        $proof.Write($Bytes, 0x194, 0x4C)
+        $proof.Write($Bytes, 0x1E8, 0x218)
+        foreach ($page in $pages) {
+            $proof.Write($Bytes, $page * 65536, 65536)
+        }
+        $proof.Write($Bytes, $runtimeTable, $tableSize + $tablePadding)
+        if ($repeat) { $proof.Write($Bytes, $sourceEnd, $Bytes.Length - $sourceEnd) }
+        $proof.Position = 0
+        $digest = (Get-FileHash -InputStream $proof -Algorithm SHA256 -ErrorAction Stop).Hash
+    } finally { $proof.Dispose() }
+    if ($digest -ne $expected[[int]$repeat] -or ($Bytes.Length -eq $section -and
+            -not [BinaryScannerV5]::MatchBytes($Bytes, $sourceEnd, [byte[]]::new(128)))) { throw "Unrecognized $($PeInfo.Architecture) Crossfade code or section layout" }
+
+    function New-CrossfadeLocation([int]$At, $After, [string]$Name) {
+        if ($After -isnot [byte[]]) {
+            [byte[]]$After = foreach ($field in $After) { [BitConverter]::GetBytes($field) }
+        }
+        $before = if (!$repeat -and $At -lt $Bytes.Length) { [byte[]]$Bytes[$At..($At + $After.Length - 1)] }
+        [pscustomobject]@{
+            Architecture = $PeInfo.Architecture; PatchName = "crossfade_enabled.$Name"; PatchOffset = $At
+            State = if ($repeat) { 'Patched' } else { 'Original' }
+            OriginalBytes = $before
+            PatchedBytes = $After
+        }
+    }
+    function New-CrossfadeCall([int]$At, [int]$Target, [string]$Name, [int]$Width = 6) {
+        $bias = $PeInfo.CodeSection.VirtualAddress - $PeInfo.CodeSection.RawPtr
+        if ($arm) { [byte[]]$call = New-Arm64BranchBytes ($At + $bias) ($sectionRva + $Target) -Link }
+        else {
+            $call = [byte[]](@(0xE8,0,0,0,0) + @(0x90) * ($Width - 5))
+            [BitConverter]::GetBytes([int]($sectionRva + $Target - $At - $bias - 5)).CopyTo($call, 1)
+        }
+        New-CrossfadeLocation $At $call $Name
+    }
+    foreach ($at in $enable) { New-CrossfadeLocation $at $enabledBytes 'enable' }
+    New-CrossfadeCall $context 0 'context'
+    New-CrossfadeCall $pair $pairEntry 'music_pair' 5
+    New-CrossfadeCall $register $registerEntry 'register_duration'
+    New-CrossfadeCall $endpoint $endpointEntry 'track_endpoint' 7
+    if ($repeat) { return }
+
+    $code = [Convert]::FromBase64String($payload)
+    $pad = $section - $Bytes.Length
+    $tail = [byte[]]::new($pad + $sectionSize)
+    $code.CopyTo($tail, $pad)
+    $header = $PeInfo.OptionalHeaderOffset
+    $virtualSize = $code.Length
+    if ($arm) {
+        # The existing ARM64 exception table has room for three packed unwind records
+        $frames = ($sectionRva + $pairEntry),0x1600071,($sectionRva + $registerEntry),0xE00025,($sectionRva + $endpointEntry),0x1E000C9
+        New-CrossfadeLocation ($runtimeTable + $tableSize) $frames 'runtime_functions'
+        New-CrossfadeLocation 0x2C0 ($tableSize + $tablePadding) 'pdata_size'
+        New-CrossfadeLocation ($header + 140) ($tableSize + $tablePadding) 'exception_size'
+    } else {
+        # The x64 table must move to keep the runtime function records contiguous
+        [byte[]]$frames = @(
+            $pairEntry, $registerEntry, 384
+            $registerEntry, $endpointEntry, 392
+            $endpointEntry, 382, 400
+        ).ForEach({ [BitConverter]::GetBytes($sectionRva + $_) })
+        $tableLength = $tableSize + $frames.Length
+        $virtualSize += $tableLength
+        [Buffer]::BlockCopy($Bytes, $runtimeTable, $tail, $pad + $code.Length, $tableSize)
+        $frames.CopyTo($tail, $pad + $code.Length + $tableSize)
+        New-CrossfadeLocation ($header + 136) @(($sectionRva + $code.Length), $tableLength) 'exception_directory'
+    }
+
+    New-CrossfadeLocation ($PeInfo.FileHeaderOffset + 2) ([uint16]8) 'section_count'
+    New-CrossfadeLocation ($header + 4) ([int](Read-PEUInt32 $Bytes ($header + 4)) + $sectionSize) 'code_size'
+    New-CrossfadeLocation ($header + 56) ($sectionRva + (($virtualSize + 4095) -band -4096)) 'image_size'
+    New-CrossfadeLocation ($header + 64) 0 'checksum'
+    New-CrossfadeLocation 0x358 ([Text.Encoding]::ASCII.GetBytes('.sxcfade')) 'section_name'
+    New-CrossfadeLocation 0x360 @($virtualSize, $sectionRva, $sectionSize, $section) 'section_layout'
+    New-CrossfadeLocation 0x37C 0x60000020 'section_flags'
+    New-CrossfadeLocation $Bytes.Length $tail 'section'
+}
+
 function Set-CrossfadeEnabledBinaryPatch {
     [CmdletBinding()]
     param (
@@ -5505,6 +5621,9 @@ function Set-CrossfadeEnabledBinaryPatch {
         -PatchName 'crossfade_enabled' `
         -Locator {
             param([byte[]]$Bytes, [object]$PeInfo)
+            if ($PeInfo.Architecture -in 'x64', 'ARM64' -and $TargetVersion -ge [version]'1.3.14') {
+                return Find-ListPlayerCrossfadePatchLocations $Bytes $PeInfo
+            }
             if ($TargetVersion -ge [version]'1.3.11') {
                 return Find-InlineCrossfadePatchLocations $Bytes $PeInfo
             }
@@ -5518,6 +5637,7 @@ function Set-CrossfadeEnabledBinaryPatch {
         } `
         -DescribeLocation {
             param([object]$Location)
+            if ($null -eq $Location.FunctionRva) { return }
             $name = if ($Location.PatchName) { $Location.PatchName } else { 'crossfade_enabled' }
             Write-Verbose ("{0} {1} function RVA 0x{2:X}, references {3}" -f
                 $name, $Location.Architecture, $Location.FunctionRva, $Location.AnchorRefCount)

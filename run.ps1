@@ -2340,7 +2340,11 @@ function Helper($paramname, [switch]$CheckOnly) {
             $json = $webjson.others
         }
         "MinJson" {
-            # Minification of all *.json
+            # Skip the legacy rule that deletes whitespace inside translated strings
+            if ($webjson.others.minjson.match -contains '  ' -and $webjson.others.minjson.match -contains '    ') {
+                if ($CheckOnly) { return $false }
+                return $xpui
+            }
             $contents = "minjson"
             $json = $webjson.others
         }

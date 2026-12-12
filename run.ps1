@@ -6189,7 +6189,7 @@ try {
         }
 
 
-        if ($offline -ge [version]'1.2.70.253') {
+        if ([version]$offline -ge [version]'1.2.70.253') {
 
             $spotify_binary_bak = $dll_bak
             $spotify_binary = $spotifyDll

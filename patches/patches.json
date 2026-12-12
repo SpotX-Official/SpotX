@@ -2887,7 +2887,7 @@
                 "fr": "1.1.70",
                 "to": ""
             },
-            "match": "(ADS_PREMIUM,isPremium:|\\.isPremium=)[\\w$]+(?:\\.payload)?(.{20,300}?isHptoHidden[:=])[\\w$]+(?:\\.payload)?",
+            "match": "(isPremium[:=])(?<=ADS_PREMIUM,isPremium:|\\.isPremium=)[\\w$]+(?:\\.payload)?(.{20,300}?isHptoHidden[:=])[\\w$]+(?:\\.payload)?",
             "replace": "$1true$2true"
         },
         "sentry": {
@@ -3000,8 +3000,8 @@
                 "fr": "1.2.55",
                 "to": ""
             },
-            "match": "=>\\{((?:(?!=>\\{).)*?(?=\"loggedin_upgrade_menu))",
-            "replace": "=>{ return null; $1"
+            "match": "=>\\{(?=[^{\"\\n]*\"loggedin_upgrade_menu)",
+            "replace": "$& return null; "
         },
         "hideEmptyYourEpisodes": {
             "version": {

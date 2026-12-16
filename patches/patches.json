@@ -941,6 +941,14 @@
                     "fr": "1.3.9",
                     "to": ""
                 }
+            },
+            "LeaderboardClickTracking": {
+                "name": "enableLeaderboardClickTracking",
+                "native_description": "Enable blur-based click tracking for leaderboard iframe ads",
+                "version": {
+                    "fr": "1.3.14",
+                    "to": ""
+                }
             }
         },
         "EnableExp": {

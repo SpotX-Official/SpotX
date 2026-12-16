@@ -2901,7 +2901,7 @@
         "disablelog": {
             "version": {
                 "fr": "1.1.70",
-                "to": ""
+                "to": "1.3.13"
             },
             "match": "sp://logging/v3/\\w+",
             "replace": ""

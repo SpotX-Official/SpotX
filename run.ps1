@@ -2982,7 +2982,7 @@ function Extract-WebpackModules {
 
     Initialize-BinaryScanner
 
-    $startIdx = [BinaryScannerV5]::FindBytes($fileContent, $searchStartMarker, 2)
+    $startIdx = [BinaryScanner]::FindBytes($fileContent, $searchStartMarker, 2)
     if ($startIdx -eq -1) {
         Write-Error "Start marker not found"
         exit 1
@@ -2990,7 +2990,7 @@ function Extract-WebpackModules {
     Write-Debug "Start marker found at index $startIdx"
 
     $endMarkerSearchOffset = $startIdx + $searchStartMarker.Length
-    $endIdx = [BinaryScannerV5]::FindBytes($fileContent, $searchEndMarker, $endMarkerSearchOffset)
+    $endIdx = [BinaryScanner]::FindBytes($fileContent, $searchEndMarker, $endMarkerSearchOffset)
     if ($endIdx -eq -1) {
         Write-Error "End marker not found after index $endMarkerSearchOffset"
         exit 1
@@ -3023,7 +3023,9 @@ function Test-BinaryBackupNeeded {
 }
 
 function Initialize-BinaryScanner {
-    if (([System.Management.Automation.PSTypeName]'BinaryScannerV5').Type) {
+    $scanner = ([System.Management.Automation.PSTypeName]'BinaryScanner').Type
+    if ($scanner) {
+        if (!$scanner.GetMethod('FindArm64FunctionRange')) { throw 'Incompatible BinaryScanner loaded, restart PowerShell' }
         return
     }
 
@@ -3031,8 +3033,7 @@ function Initialize-BinaryScanner {
 using System;
 using System.Collections.Generic;
 
-// Bump the type name when the scanner API changes
-public static class BinaryScannerV5 {
+public static class BinaryScanner {
     public static int FindBytes(byte[] data, byte[] pattern, int start) {
         return FindBytes(data, pattern, start, data == null ? 0 : data.Length);
     }
@@ -3126,24 +3127,6 @@ public static class BinaryScannerV5 {
             if (nextRva < 0) continue;
             int disp = BitConverter.ToInt32(bytes, p + 3);
             if (nextRva + disp == targetRva) result.Add(p);
-        }
-        return result.ToArray();
-    }
-
-    public static int[] FindCrossfadeGateCallsToRva(byte[] bytes, int start, int length, long targetRva, int[] rawPtrs, int[] rawSizes, int[] virtualAddresses) {
-        var result = new List<int>();
-        if (bytes == null || rawPtrs == null || rawSizes == null || virtualAddresses == null) return result.ToArray();
-        if (rawPtrs.Length != rawSizes.Length || rawPtrs.Length != virtualAddresses.Length) return result.ToArray();
-        if (start < 0) start = 0;
-        int end = (int)Math.Min(bytes.Length, (long)start + length);
-        for (int p = start; p + 6 <= end; p++) {
-            if (bytes[p] != 0xE8) continue;
-            long nextRva = OffsetToRva(p + 5, rawPtrs, rawSizes, virtualAddresses);
-            if (nextRva < 0) continue;
-            int disp = BitConverter.ToInt32(bytes, p + 1);
-            if (nextRva + disp == targetRva && bytes[p + 5] == 0x88) {
-                result.Add(p);
-            }
         }
         return result.ToArray();
     }
@@ -3242,26 +3225,6 @@ public static class BinaryScannerV5 {
         return bestBegin < 0 ? Array.Empty<long>() : new long[] { bestBegin, bestFinish };
     }
 
-    public static int FindArm64ListPlayerOwnerPage(byte[] bytes, int start, int addOffset) {
-        if (start < 0 || addOffset < start || addOffset > bytes.Length - 4) return -1;
-        uint add = BitConverter.ToUInt32(bytes, addOffset);
-        uint register = (add >> 5) & 31;
-        if ((add & 0xFFC0001F) != 0x91000000 || register < 19 || register > 28) return -1;
-
-        for (int p = addOffset - 4; p >= start; p -= 4) {
-            uint word = BitConverter.ToUInt32(bytes, p);
-            if ((word & 0xFC000000) == 0x94000000) continue;
-            bool isPage = (word & 0x9F000000) == 0x90000000;
-            if ((word & 31) == register)
-                return isPage && BitConverter.ToUInt32(bytes, p + 4) == add ? p : -1;
-            // Calls preserve X19-X28 and the allowed straight-line instructions only write Rd or memory
-            uint op = word >> 24;
-            if (!isPage && op != 0x18 && op != 0x2A && op != 0x39 && op != 0x52 &&
-                op != 0x53 && op != 0x91 && op != 0xAA && op != 0xF9) return -1;
-        }
-        return -1;
-    }
-
     public static int[] FindArm64BlockSlotsCallers(byte[] bytes, int start, int length, uint enumValue) {
         var result = new List<int>();
         if (bytes == null || length < 12 || enumValue > 0xFFFF) return result.ToArray();
@@ -3305,7 +3268,7 @@ public static class BinaryScannerV5 {
         throw "BinaryScanner initialization failed: $compilerError"
     }
 
-    if (-not ([System.Management.Automation.PSTypeName]'BinaryScannerV5').Type) {
+    if (-not ([System.Management.Automation.PSTypeName]'BinaryScanner').Type) {
         throw "BinaryScanner initialization failed: Type was not loaded"
     }
 }
@@ -3496,8 +3459,8 @@ function Get-UniqueBinaryAnchor {
 
     $anchorText = if ($NullTerminated) { "$Text`0" } else { $Text }
     $anchor = [Text.Encoding]::ASCII.GetBytes($anchorText)
-    $anchorOffset = [BinaryScannerV5]::FindBytes($Bytes, $anchor, 0)
-    if ($anchorOffset -lt 0 -or [BinaryScannerV5]::FindBytes($Bytes, $anchor, $anchorOffset + 1) -ge 0) {
+    $anchorOffset = [BinaryScanner]::FindBytes($Bytes, $anchor, 0)
+    if ($anchorOffset -lt 0 -or [BinaryScanner]::FindBytes($Bytes, $anchor, $anchorOffset + 1) -ge 0) {
         throw "$Text anchor was not found uniquely"
     }
 
@@ -3622,7 +3585,7 @@ function Get-BinaryPatchFunctionRange {
     )
 
     if ($PeInfo.Architecture -eq 'x64') {
-        return , ([BinaryScannerV5]::FindFunctionRange(
+        return , ([BinaryScanner]::FindFunctionRange(
             $Bytes,
             [int]$Context.RuntimeFunctions.RawPtr,
             [int]$Context.RuntimeFunctions.RawSize,
@@ -3632,7 +3595,7 @@ function Get-BinaryPatchFunctionRange {
         ))
     }
     if ($PeInfo.Architecture -eq 'ARM64') {
-        return , ([BinaryScannerV5]::FindArm64FunctionRange(
+        return , ([BinaryScanner]::FindArm64FunctionRange(
             $Bytes,
             [int]$Context.RuntimeFunctions.RawPtr,
             [int]$Context.RuntimeFunctions.RawSize,
@@ -3661,7 +3624,7 @@ function Find-ResetDllSignBinaryPatchLocation {
 
     switch ($PeInfo.Architecture) {
         'x64' {
-            $anchorRefs = @([BinaryScannerV5]::FindRipLeaRefs(
+            $anchorRefs = @([BinaryScanner]::FindRipLeaRefs(
                 $Bytes,
                 [int]$context.Text.RawPtr,
                 [int]$context.Text.RawSize,
@@ -3673,7 +3636,7 @@ function Find-ResetDllSignBinaryPatchLocation {
             $patchedBytes = Convert-HexStringToBytes 'B8 01 00 00 00 C3'
         }
         'ARM64' {
-            $anchorRefs = @([BinaryScannerV5]::FindXrefArm64(
+            $anchorRefs = @([BinaryScanner]::FindXrefArm64(
                 $Bytes,
                 [uint64]$anchor.Rva,
                 [uint64]$context.Text.VirtualAddress,
@@ -3714,7 +3677,7 @@ function Find-ResetDllSignBinaryPatchLocation {
     }
     $patchOffset = [int64]$patchOffset
 
-    if ([BinaryScannerV5]::MatchBytes($Bytes, [int]$patchOffset, $patchedBytes)) {
+    if ([BinaryScanner]::MatchBytes($Bytes, [int]$patchOffset, $patchedBytes)) {
         $state = 'Patched'
         $originalBytes = $null
     }
@@ -3839,13 +3802,13 @@ function Read-X64BlockSlotsField {
         'CmpRdiBl' { $disp8 = Convert-HexStringToBytes '38 5F'; $disp32 = Convert-HexStringToBytes '38 9F' }
     }
 
-    if ([BinaryScannerV5]::MatchBytes($Bytes, $Offset, $disp8) -and ($Offset + 3) -le $Bytes.Length) {
+    if ([BinaryScanner]::MatchBytes($Bytes, $Offset, $disp8) -and ($Offset + 3) -le $Bytes.Length) {
         return [PSCustomObject]@{
             Value      = [int64](Read-X64SignedByte -Bytes $Bytes -Offset ($Offset + 2))
             NextOffset = $Offset + 3
         }
     }
-    if ([BinaryScannerV5]::MatchBytes($Bytes, $Offset, $disp32) -and ($Offset + 6) -le $Bytes.Length) {
+    if ([BinaryScanner]::MatchBytes($Bytes, $Offset, $disp32) -and ($Offset + 6) -le $Bytes.Length) {
         return [PSCustomObject]@{
             Value      = [int64][BitConverter]::ToInt32($Bytes, $Offset + 2)
             NextOffset = $Offset + 6
@@ -3902,7 +3865,7 @@ function Get-X64BlockSlotsMapperEnumValue {
         foreach ($stringCase in $stringCases) {
             $caseOffset = [int]$anchorRef - $stringCase.PrefixLength
             if ($caseOffset -lt $mapperOffset -or
-                -not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $caseOffset, $stringCase.Pattern, $stringCase.Mask)) {
+                -not [BinaryScanner]::MatchMaskedBytes($Bytes, $caseOffset, $stringCase.Pattern, $stringCase.Mask)) {
                 continue
             }
 
@@ -3965,14 +3928,14 @@ function Get-X64BlockSlotsMapperEnumValue {
                 $branchOffset = [int]$dispatch.Offset
                 $selectsEquality = ($dispatch.BranchOnEqual -eq $dispatch.MatchTaken)
                 if ($selectsEquality -and $branchOffset -ge ($mapperOffset + 4) -and
-                    [BinaryScannerV5]::MatchBytes($Bytes, $branchOffset - 4, $cmpR8d8)) {
+                    [BinaryScanner]::MatchBytes($Bytes, $branchOffset - 4, $cmpR8d8)) {
                     $enumValue = [int64](Read-X64SignedByte -Bytes $Bytes -Offset ($branchOffset - 1))
                     if ($enumValue -gt 0 -and $enumValue -le 0x3FF) {
                         $enumValues['{0:X}' -f $enumValue] = [uint32]$enumValue
                     }
                 }
                 if ($selectsEquality -and $branchOffset -ge ($mapperOffset + 7) -and
-                    [BinaryScannerV5]::MatchBytes($Bytes, $branchOffset - 7, $cmpR8d32)) {
+                    [BinaryScanner]::MatchBytes($Bytes, $branchOffset - 7, $cmpR8d32)) {
                     $enumValue = [BitConverter]::ToUInt32($Bytes, $branchOffset - 4)
                     if ($enumValue -gt 0 -and $enumValue -le 0x3FF) {
                         $enumValues['{0:X}' -f $enumValue] = $enumValue
@@ -3981,10 +3944,10 @@ function Get-X64BlockSlotsMapperEnumValue {
 
                 $sequenceStart = [Math]::Max($mapperOffset, $branchOffset - 0x100)
                 for ($candidateOffset = $sequenceStart; $candidateOffset -lt $branchOffset; $candidateOffset++) {
-                    if (-not [BinaryScannerV5]::MatchBytes($Bytes, $candidateOffset, $movEcxR8d)) {
+                    if (-not [BinaryScanner]::MatchBytes($Bytes, $candidateOffset, $movEcxR8d)) {
                         continue
                     }
-                    $sequenceEnums = [BinaryScannerV5]::FindX64BlockSlotsSequenceEnums(
+                    $sequenceEnums = [BinaryScanner]::FindX64BlockSlotsSequenceEnums(
                         $Bytes, ($candidateOffset + $movEcxR8d.Length), $branchOffset, $dispatch.MatchTaken)
                     foreach ($enumValue in $sequenceEnums) {
                         $enumValues['{0:X}' -f [uint32]$enumValue] = [uint32]$enumValue
@@ -4010,7 +3973,7 @@ function Get-X64BlockSlotsPredicateInfo {
     )
 
     try {
-        $runtimeRange = [BinaryScannerV5]::FindFunctionRange(
+        $runtimeRange = [BinaryScanner]::FindFunctionRange(
             $Bytes,
             [int]$RuntimeFunctions.RawPtr,
             [int]$RuntimeFunctions.RawSize,
@@ -4042,7 +4005,7 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $codeOffset = [int]$functionOffset
         $endbr64 = Convert-HexStringToBytes 'F3 0F 1E FA'
-        if ([BinaryScannerV5]::MatchBytes($Bytes, $codeOffset, $endbr64)) {
+        if ([BinaryScanner]::MatchBytes($Bytes, $codeOffset, $endbr64)) {
             $codeOffset += $endbr64.Length
         }
 
@@ -4069,7 +4032,7 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $prologue = Convert-HexStringToBytes '48 89 5C 24 00 57 48 83 EC 00 32 DB'
         $prologueMask = Convert-HexStringToBytes 'FF FF FF FF 00 FF FF FF FF 00 FF FF'
-        if (-not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $codeOffset, $prologue, $prologueMask)) {
+        if (-not [BinaryScanner]::MatchMaskedBytes($Bytes, $codeOffset, $prologue, $prologueMask)) {
             return $null
         }
 
@@ -4081,7 +4044,7 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $patchOffset = $codeOffset + $prologue.Length
         $originalPatch = Convert-HexStringToBytes '48 8B F9'
-        if ([BinaryScannerV5]::MatchBytes($Bytes, $patchOffset, $originalPatch)) {
+        if ([BinaryScanner]::MatchBytes($Bytes, $patchOffset, $originalPatch)) {
             $state = 'Original'
         }
         elseif (($patchOffset + 3) -le $functionEndOffset -and $Bytes[$patchOffset] -eq 0xEB -and $Bytes[$patchOffset + 2] -eq 0x90) {
@@ -4125,7 +4088,7 @@ function Get-X64BlockSlotsPredicateInfo {
         $cursor += 5
 
         $testAl = Convert-HexStringToBytes '84 C0'
-        if (-not [BinaryScannerV5]::MatchBytes($Bytes, $cursor, $testAl)) {
+        if (-not [BinaryScanner]::MatchBytes($Bytes, $cursor, $testAl)) {
             return $null
         }
         $cursor += $testAl.Length
@@ -4139,14 +4102,14 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $setTrueOffset = $cursor
         if ($helperToTrue.TargetOffset -ne $setTrueOffset -or
-            -not [BinaryScannerV5]::MatchBytes($Bytes, $setTrueOffset, (Convert-HexStringToBytes 'B3 01'))) {
+            -not [BinaryScanner]::MatchBytes($Bytes, $setTrueOffset, (Convert-HexStringToBytes 'B3 01'))) {
             return $null
         }
         $cursor += 2
 
         $returnFalseOffset = $cursor
         if ($gateToFalse.TargetOffset -ne $returnFalseOffset -or $fallbackToFalse.TargetOffset -ne $returnFalseOffset -or
-            -not [BinaryScannerV5]::MatchBytes($Bytes, $returnFalseOffset, (Convert-HexStringToBytes '8A C3'))) {
+            -not [BinaryScanner]::MatchBytes($Bytes, $returnFalseOffset, (Convert-HexStringToBytes '8A C3'))) {
             return $null
         }
         $cursor += 2
@@ -4158,7 +4121,7 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $epilogue = Convert-HexStringToBytes '48 8B 5C 24 00 48 83 C4 00 5F C3'
         $epilogueMask = Convert-HexStringToBytes 'FF FF FF FF 00 FF FF FF 00 FF FF'
-        if (-not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $epilogueOffset, $epilogue, $epilogueMask)) {
+        if (-not [BinaryScanner]::MatchMaskedBytes($Bytes, $epilogueOffset, $epilogue, $epilogueMask)) {
             return $null
         }
 
@@ -4184,7 +4147,7 @@ function Get-X64BlockSlotsPredicateInfo {
             return $null
         }
         $patchedBytes = [byte[]]@(0xEB, [byte]$jumpDisplacement, 0x90)
-        if ($state -eq 'Patched' -and -not [BinaryScannerV5]::MatchBytes($Bytes, $patchOffset, $patchedBytes)) {
+        if ($state -eq 'Patched' -and -not [BinaryScanner]::MatchBytes($Bytes, $patchOffset, $patchedBytes)) {
             return $null
         }
 
@@ -4294,7 +4257,7 @@ function Find-X64BlockSlotsBinaryPatchLocation {
     foreach ($callPattern in $callPatterns) {
         $searchOffset = $textStart
         while ($searchOffset -lt $textEnd) {
-            $callOffset = [BinaryScannerV5]::FindMaskedBytes(
+            $callOffset = [BinaryScanner]::FindMaskedBytes(
                 $Bytes,
                 $callPattern.Pattern,
                 $callPattern.Mask,
@@ -4505,10 +4468,10 @@ function Get-Arm64BlockSlotsPredicateInfo {
         $patchOffset = $functionOffset + 0x0C
         $originalBytes = Convert-HexStringToBytes 'F3 03 00 AA'
         $patchedBytes = New-Arm64BranchBytes -InstructionRva ($TargetRva + 0x0C) -TargetRva $returnFalseRva
-        if ([BinaryScannerV5]::MatchBytes($Bytes, [int]$patchOffset, $originalBytes)) {
+        if ([BinaryScanner]::MatchBytes($Bytes, [int]$patchOffset, $originalBytes)) {
             $state = 'Original'
         }
-        elseif ([BinaryScannerV5]::MatchBytes($Bytes, [int]$patchOffset, $patchedBytes)) {
+        elseif ([BinaryScanner]::MatchBytes($Bytes, [int]$patchOffset, $patchedBytes)) {
             $state = 'Patched'
         }
         else {
@@ -4596,7 +4559,7 @@ function Find-Arm64BlockSlotsBinaryPatchLocation {
         -MapperEndRva $mapper.EndRva `
         -AnchorRefs $anchorRefs
 
-    $callers = @([BinaryScannerV5]::FindArm64BlockSlotsCallers(
+    $callers = @([BinaryScanner]::FindArm64BlockSlotsCallers(
         $Bytes,
         [int]$context.Text.RawPtr,
         [int]$context.Text.RawSize,
@@ -4697,14 +4660,14 @@ function Invoke-VerifiedBinaryPatch {
             }
 
             if ($location.State -eq 'Patched') {
-                if (-not [BinaryScannerV5]::MatchBytes($bytes, [int]$location.PatchOffset, $location.PatchedBytes)) {
+                if (-not [BinaryScanner]::MatchBytes($bytes, [int]$location.PatchOffset, $location.PatchedBytes)) {
                     throw "Unexpected $PatchName patched state"
                 }
             }
             elseif ($location.State -ne 'Original' -or
                 $null -eq $location.OriginalBytes -or $location.OriginalBytes.Length -eq 0 -or
                 $location.OriginalBytes.Length -ne $location.PatchedBytes.Length -or
-                -not [BinaryScannerV5]::MatchBytes($bytes, [int]$location.PatchOffset, $location.OriginalBytes)) {
+                -not [BinaryScanner]::MatchBytes($bytes, [int]$location.PatchOffset, $location.OriginalBytes)) {
                 throw "Unexpected $PatchName patch state"
             }
             if ($location.PatchOffset -lt $previousEnd) { throw "$PatchName patch locations overlap" }
@@ -4729,7 +4692,7 @@ function Invoke-VerifiedBinaryPatch {
             if ($writtenBytes.Length -ne $bytes.Length) {
                 throw "$PatchName patch changed file length"
             }
-            if (-not [BinaryScannerV5]::MatchBytes($writtenBytes, 0, $patchedFileBytes)) {
+            if (-not [BinaryScanner]::MatchBytes($writtenBytes, 0, $patchedFileBytes)) {
                 throw "$PatchName patch changed unexpected bytes"
             }
         }
@@ -4737,11 +4700,11 @@ function Invoke-VerifiedBinaryPatch {
             $patchError = $_.Exception.Message
             try {
                 $restoredBytes = [System.IO.File]::ReadAllBytes($FilePath)
-                if ($restoredBytes.Length -ne $bytes.Length -or -not [BinaryScannerV5]::MatchBytes($restoredBytes, 0, $bytes)) {
+                if ($restoredBytes.Length -ne $bytes.Length -or -not [BinaryScanner]::MatchBytes($restoredBytes, 0, $bytes)) {
                     [System.IO.File]::WriteAllBytes($FilePath, $bytes)
                     $restoredBytes = [System.IO.File]::ReadAllBytes($FilePath)
                 }
-                if ($restoredBytes.Length -ne $bytes.Length -or -not [BinaryScannerV5]::MatchBytes($restoredBytes, 0, $bytes)) {
+                if ($restoredBytes.Length -ne $bytes.Length -or -not [BinaryScanner]::MatchBytes($restoredBytes, 0, $bytes)) {
                     throw 'rollback verification failed'
                 }
             }
@@ -4753,9 +4716,8 @@ function Invoke-VerifiedBinaryPatch {
         }
 
         foreach ($location in $locations) {
-            $locationName = if ($location.PatchName) { $location.PatchName } else { $PatchName }
             Write-Verbose ("{0} patched at offset 0x{1:X} with {2}" -f
-                $locationName,
+                $PatchName,
                 $location.PatchOffset,
                 (($location.PatchedBytes | ForEach-Object { $_.ToString('X2') }) -join ' '))
         }
@@ -4789,463 +4751,15 @@ function Set-BlockSlotsBinaryPatch {
 }
 
 function Get-SettingKeyReferences {
-    param([byte[]]$Bytes, $PeInfo, $Context, [string]$Key, [switch]$IncludeReusedPages)
+    param([byte[]]$Bytes, $PeInfo, $Context, [string]$Key)
 
     $anchor = Get-UniqueBinaryAnchor -Bytes $Bytes -PeInfo $PeInfo -Text $Key -NullTerminated
     $text = $Context.Text
     if ($PeInfo.Architecture -eq 'x64') {
-        return [BinaryScannerV5]::FindRipLeaRefs($Bytes, $text.RawPtr, $text.RawSize, $anchor.Rva,
+        return [BinaryScanner]::FindRipLeaRefs($Bytes, $text.RawPtr, $text.RawSize, $anchor.Rva,
             $Context.RawPtrs, $Context.RawSizes, $Context.VirtualAddresses)
     }
-    $direct = [BinaryScannerV5]::FindXrefArm64($Bytes, $anchor.Rva, $text.VirtualAddress, $text.RawPtr, $text.RawSize)
-    $direct
-    if (-not $IncludeReusedPages) { return }
-
-    # A later call can reuse the string page in a nonvolatile register
-    $bias = $text.VirtualAddress - $text.RawPtr
-    foreach ($ref in $direct) {
-        $add = Read-Arm64Instruction $Bytes ($ref + 4)
-        $register = ($add -shr 5) -band 31
-        if (($add -band 31) -ne 0 -or $register -lt 19 -or $register -gt 28) { continue }
-        $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $Context ($ref + $bias)
-        if ($range.Length -ne 2) { throw "Missing function range for $Key" }
-        $end = $range[1] - $bias
-        $pattern = [BitConverter]::GetBytes($add)
-        $start = $ref + 8
-        while (($next = [BinaryScannerV5]::FindBytes($Bytes, $pattern, $start, ($end - $start))) -ge 0) {
-            $start = $next + 1
-            if (($next -band 3) -or $direct.Contains($next - 4)) { continue }
-            $page = [BinaryScannerV5]::FindArm64ListPlayerOwnerPage($Bytes, $ref, $next)
-            if ($page -lt 0) { throw "Unresolved ARM64 $Key page at offset $('{0:X}' -f $next)" }
-            if ($page -eq $ref) { $next }
-        }
-    }
-}
-
-function Find-X64CrossfadeEnabledBinaryPatchLocation {
-    param(
-        [byte[]]$Bytes,
-        [object]$PeInfo
-    )
-
-    $context = Get-BinaryPatchContext -PeInfo $PeInfo
-    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'crossfade_enabled' | Select-Object -Unique)
-    if ($anchorRefs.Count -eq 0) {
-        throw 'No x64 code reference to crossfade_enabled was found'
-    }
-
-    $getterFunctions = @{}
-    foreach ($anchorRef in $anchorRefs) {
-        $refRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $anchorRef
-        if ($null -eq $refRva) { continue }
-        $range = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $refRva
-        if ($range.Length -eq 2) {
-            $getterFunctions['{0:X}' -f [int64]$range[0]] = [PSCustomObject]@{
-                StartRva = [int64]$range[0]
-                EndRva   = [int64]$range[1]
-            }
-        }
-    }
-    if ($getterFunctions.Count -ne 1) {
-        throw "Expected one x64 crossfade getter function, found $($getterFunctions.Count)"
-    }
-    $getter = @($getterFunctions.Values)[0]
-
-    $gateContextPattern = Convert-HexStringToBytes '48 8B 0B 00 00 00 00 00 88 45 00 48 8D 4D 00 E8'
-    $gateContextMask = Convert-HexStringToBytes 'FF FF FF 00 00 00 00 00 FF FF 00 FF FF FF 00 FF'
-    $equalizerKey = [Text.Encoding]::ASCII.GetBytes("use_playback_settings_equalizer`0")
-    $equalizerKeyOffset = [BinaryScannerV5]::FindBytes($Bytes, $equalizerKey, 0)
-    $equalizerKeyRva = if ($equalizerKeyOffset -ge 0 -and
-        [BinaryScannerV5]::FindBytes($Bytes, $equalizerKey, $equalizerKeyOffset + 1) -lt 0) {
-        Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $equalizerKeyOffset
-    }
-
-    $twoReadsPattern = Convert-HexStringToBytes '48 8B 0B 00 00 00 00 00 88 45 00 48 8B 0B E8 00 00 00 00 88 45 00'
-    $twoReadsMask = Convert-HexStringToBytes 'FF FF FF 00 00 00 00 00 FF FF 00 FF FF FF FF 00 00 00 00 FF FF 00'
-    $hasGateContext = {
-        param([int]$Candidate)
-
-        $legacyContext = [BinaryScannerV5]::MatchMaskedBytes($Bytes, $Candidate - 3, $gateContextPattern, $gateContextMask)
-        if (-not $legacyContext -and ($null -eq $equalizerKeyRva -or
-            -not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $Candidate - 3, $twoReadsPattern, $twoReadsMask))) {
-            return $false
-        }
-        $contextLength = if ($legacyContext) { $gateContextPattern.Length } else { $twoReadsPattern.Length }
-        $candidateRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $Candidate
-        if ($null -eq $candidateRva) { return $false }
-        $callerRange = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $candidateRva
-        if ($callerRange.Length -ne 2 -or ($candidateRva - 3) -lt $callerRange[0] -or
-            ($candidateRva - 3 + $contextLength) -gt $callerRange[1]) { return $false }
-        if ($legacyContext) { return $true }
-
-        # Resolve the second call and look for the equalizer key inside its target function
-        $equalizerCallDelta = 11
-        $equalizerDisplacement = [BitConverter]::ToInt32($Bytes, $Candidate + $equalizerCallDelta + 1)
-        $equalizerRva = $candidateRva + $equalizerCallDelta + 5 + $equalizerDisplacement
-        $equalizerRange = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $equalizerRva
-        if ($equalizerRange.Length -ne 2 -or $equalizerRange[0] -ne $equalizerRva) { return $false }
-        $equalizerOffset = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $equalizerRva
-        $equalizerLength = $equalizerRange[1] - $equalizerRva
-        if ($null -eq $equalizerOffset -or $equalizerOffset + $equalizerLength -gt $textEnd) { return $false }
-
-        return [BinaryScannerV5]::FindRipLeaRefs(
-            $Bytes, [int]$equalizerOffset, [int]$equalizerLength, $equalizerKeyRva,
-            $context.RawPtrs, $context.RawSizes, $context.VirtualAddresses
-        ).Length -gt 0
-    }
-
-    $textEnd = [int64]$context.Text.RawPtr + [int64]$context.Text.RawSize
-    $originalCandidates = @([BinaryScannerV5]::FindCrossfadeGateCallsToRva(
-        $Bytes,
-        [int]$context.Text.RawPtr,
-        [int]$context.Text.RawSize,
-        $getter.StartRva,
-        $context.RawPtrs,
-        $context.RawSizes,
-        $context.VirtualAddresses
-    ) | Select-Object -Unique | Where-Object { & $hasGateContext ([int]$_) })
-
-    $patchedBytes = Convert-HexStringToBytes 'B0 01 90 90 90'
-    $patchedCandidates = @()
-    $searchOffset = [int]$context.Text.RawPtr
-    while ($searchOffset -lt $textEnd) {
-        $candidate = [BinaryScannerV5]::FindBytes($Bytes, $patchedBytes, $searchOffset)
-        if ($candidate -lt 0 -or $candidate + 13 -gt $textEnd) { break }
-        $searchOffset = $candidate + 1
-        if (-not (& $hasGateContext $candidate)) { continue }
-        $patchedCandidates += [int]$candidate
-    }
-
-    if (($originalCandidates.Count + $patchedCandidates.Count) -ne 1) {
-        throw "Expected one x64 crossfade gate call site, found $($originalCandidates.Count + $patchedCandidates.Count)"
-    }
-
-    if ($originalCandidates.Count -eq 1) {
-        $patchOffset = [int64]$originalCandidates[0]
-        $patchRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $patchOffset
-        if ($null -eq $patchRva) {
-            throw 'x64 crossfade call site RVA was not found'
-        }
-        $displacement = [int64]$getter.StartRva - ([int64]$patchRva + 5)
-        if ($displacement -lt [int32]::MinValue -or $displacement -gt [int32]::MaxValue) {
-            throw 'x64 crossfade call target is out of range'
-        }
-        $originalBytes = [byte[]](@(0xE8) + [BitConverter]::GetBytes([int32]$displacement))
-        if (-not [BinaryScannerV5]::MatchBytes($Bytes, [int]$patchOffset, $originalBytes)) {
-            throw 'Unexpected x64 crossfade call bytes'
-        }
-        $state = 'Original'
-    }
-    else {
-        $patchOffset = [int64]$patchedCandidates[0]
-        $originalBytes = $null
-        $state = 'Patched'
-    }
-
-    return [PSCustomObject]@{
-        Architecture  = 'x64'
-        FunctionRva   = $getter.StartRva
-        PatchOffset   = $patchOffset
-        OriginalBytes = $originalBytes
-        PatchedBytes  = $patchedBytes
-        State         = $state
-        AnchorRefCount = $anchorRefs.Count
-    }
-}
-
-
-
-function Find-Arm64CrossfadeEnabledBinaryPatchLocation {
-    param(
-        [byte[]]$Bytes,
-        [object]$PeInfo
-    )
-
-    $context = Get-BinaryPatchContext -PeInfo $PeInfo
-    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'crossfade_enabled')
-    if ($anchorRefs.Count -eq 0) {
-        throw 'No ARM64 code reference to crossfade_enabled was found'
-    }
-
-    $patchedBytes = Convert-HexStringToBytes '20 00 80 52'
-    $candidates = @{}
-    foreach ($anchorRef in $anchorRefs) {
-        $refRva = Get-PERvaFromOffset $PeInfo.Sections $anchorRef
-        if ($null -eq $refRva) { continue }
-        $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $context $refRva
-        if ($range.Length -ne 2) { continue }
-        $addOffset = [int64]$anchorRef + 4
-        $addAnchor = Read-Arm64Instruction -Bytes $Bytes -Offset $addOffset
-        if (($addAnchor -band [uint32]0xFFC0001FL) -ne [uint32]0x91000003L) { continue }
-
-        $movKey = Read-Arm64Instruction -Bytes $Bytes -Offset ($addOffset + 4)
-        if (($movKey -band [uint32]0x9F000000L) -eq [uint32]0x90000000L) {
-            $ownerPage, $addOtherKey, $movKey, $movDefault, $movResolver, $movOwner, $patchInstruction, $ownerReload, $storeResult =
-                Read-Arm64Instruction $Bytes ($addOffset + 4) -Count 9
-            $patchOffset = $addOffset + 28
-            $resultOffset = $addOffset + 36
-            if ((($addOtherKey -shr 5) -band 31) -ne ($ownerPage -band 31) -or
-                ($ownerReload -band [uint32]0xFFC0001FL) -ne
-                    ([uint32]0xF9400000L -bor (($movOwner -shr 16) -band 31))) { continue }
-        }
-        else {
-            $movKey, $movOwner, $movDefault, $movResolver, $addOtherKey, $patchInstruction, $storeResult =
-                Read-Arm64Instruction $Bytes ($addOffset + 4) -Count 7
-            $patchOffset = $addOffset + 24
-            $resultOffset = $addOffset + 28
-        }
-
-        if ($movKey -ne [uint32]0xAA0003E2L -or
-            ($movOwner -band [uint32]0xFFE0FFFFL) -ne [uint32]0xAA0003E0L -or
-            $movDefault -ne [uint32]0x52800025L -or
-            ($movResolver -band [uint32]0xFFE0FFFFL) -ne [uint32]0xAA0003E4L -or
-            ($addOtherKey -band [uint32]0xFFC0001FL) -ne [uint32]0x91000001L -or
-            ($storeResult -band [uint32]0xFFFFFFE0L) -ne [uint32]0x2A0003E0L) {
-            continue
-        }
-
-        $patchRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $patchOffset
-        if ($null -eq $patchRva -or $patchRva -lt $range[0] -or
-            ($patchRva + $resultOffset - $patchOffset + 4) -gt $range[1]) { continue }
-        if (($patchInstruction -band [uint32]0xFC000000L) -eq [uint32]0x94000000L) {
-            $targetRva = Get-Arm64BranchTargetRva -Instruction $patchInstruction -InstructionRva $patchRva -Kind BL
-            $textRvaEnd = [int64]$context.Text.VirtualAddress + [Math]::Max([int64]$context.Text.VirtualSize, [int64]$context.Text.RawSize)
-            if ($targetRva -lt [int64]$context.Text.VirtualAddress -or $targetRva -ge $textRvaEnd) { continue }
-            $state = 'Original'
-            $originalBytes = [BitConverter]::GetBytes([uint32]$patchInstruction)
-        }
-        elseif ($patchInstruction -eq [uint32]0x52800020L) {
-            $state = 'Patched'
-            $originalBytes = $null
-        }
-        else {
-            continue
-        }
-
-        $candidates[$patchOffset] = [PSCustomObject]@{
-            Architecture   = 'ARM64'
-            FunctionRva    = $range[0]
-            PatchOffset    = $patchOffset
-            OriginalBytes  = $originalBytes
-            PatchedBytes   = $patchedBytes
-            State          = $state
-            AnchorRefCount = $anchorRefs.Count
-        }
-    }
-
-    if ($candidates.Count -ne 1) {
-        throw "Expected one ARM64 crossfade boolean call site, found $($candidates.Count)"
-    }
-    return @($candidates.Values)[0]
-}
-
-function Find-X64ListPlayerBinaryPatchLocation {
-    param([byte[]]$Bytes, [object]$PeInfo)
-
-    if ($PeInfo.Architecture -ne 'x64') { throw 'ListPlayer locator requires x64' }
-    $context = Get-BinaryPatchContext -PeInfo $PeInfo
-    $ownerBytes = [Text.Encoding]::ASCII.GetBytes("core-list-player`0")
-    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'enable_list_player')
-
-    $pattern = Convert-HexStringToBytes (
-        '48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 48 8B F9 ' +
-        '48 8D 2D 00 00 00 00 48 8B CD E8 00 00 00 00 48 8D 35 00 00 00 00 ' +
-        '48 8B D8 48 8B CE E8 00 00 00 00 45 33 C9 48 89 6C 24 20 4C 8D 44 24 20 ' +
-        '48 89 5C 24 28 48 8D 54 24 30 48 89 74 24 30 48 8B CF 48 89 44 24 38 ' +
-        '00 00 00 00 00 48 8B 5C 24 50 48 8B 6C 24 58 48 8B 74 24 60 48 83 C4 40 5F C3'
-    )
-    $mask = [byte[]](@(0xFF) * $pattern.Length)
-    foreach ($span in @(@(0x1A, 4), @(0x22, 4), @(0x29, 4), @(0x34, 4), @(0x5C, 5))) {
-        for ($i = 0; $i -lt $span[1]; $i++) { $mask[$span[0] + $i] = 0 }
-    }
-    $patchedBytes = Convert-HexStringToBytes 'B0 00 90 90 90'
-    $optionalBool = Convert-HexStringToBytes 'FF D7 33 FF 40 38 78 01 74 03 44 8A 30'
-    $returnBool = Convert-HexStringToBytes '41 8A C6 48 8B 4D F8'
-    $candidates = @{}
-    foreach ($reference in $anchorRefs) {
-        $refRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $reference
-        $range = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $refRva
-        if ($range.Length -ne 2 -or $refRva - [int64]$range[0] -ne 0x17 -or
-            [int64]$range[1] - [int64]$range[0] -ne $pattern.Length) { continue }
-        $start = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $range[0]
-        if ($null -eq $start -or -not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $start, $pattern, $mask)) { continue }
-        $ownerRva = [int64]$range[0] + 0x2D + [BitConverter]::ToInt32($Bytes, $start + 0x29)
-        $ownerOffset = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $ownerRva
-        if ($null -eq $ownerOffset -or -not [BinaryScannerV5]::MatchBytes($Bytes, $ownerOffset, $ownerBytes)) { continue }
-
-        # The registration function uses the same strings but does not return a boolean
-        $callers = @([BinaryScannerV5]::FindCrossfadeGateCallsToRva(
-            $Bytes, [int]$context.Text.RawPtr, [int]$context.Text.RawSize, $range[0],
-            $context.RawPtrs, $context.RawSizes, $context.VirtualAddresses
-        ) | Where-Object {
-            $callRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $_
-            $callRange = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $callRva
-            $callRange.Length -eq 2 -and $callRva + 7 -le $callRange[1] -and ($Bytes[$_ + 6] -band 0x38) -eq 0
-        })
-        if ($callers.Count -eq 0) { continue }
-        $offset = $start + 0x5C
-        $originalBytes = $null
-        if ([BinaryScannerV5]::MatchBytes($Bytes, $offset, $patchedBytes)) {
-            $state = 'Patched'
-        }
-        elseif ($Bytes[$offset] -eq 0xE8) {
-            $targetRva = [int64]$range[0] + 0x61 + [BitConverter]::ToInt32($Bytes, $offset + 1)
-            $targetRange = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $targetRva
-            if ($targetRange.Length -ne 2 -or $targetRange[0] -ne $targetRva) { continue }
-            $target = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $targetRva
-            if ($null -eq $target) { continue }
-            $end = $target + $targetRange[1] - $targetRva
-            $optionalOffset = [BinaryScannerV5]::FindBytes($Bytes, $optionalBool, $target)
-            $returnOffset = [BinaryScannerV5]::FindBytes($Bytes, $returnBool, $target)
-            if ($optionalOffset -lt $target -or $optionalOffset + $optionalBool.Length -gt $end -or
-                $returnOffset -lt $optionalOffset -or $returnOffset + $returnBool.Length -gt $end) { continue }
-            $originalBytes = [byte[]]$Bytes[$offset..($offset + 4)]
-            $state = 'Original'
-        }
-        else { continue }
-        $candidates[$offset] = [PSCustomObject]@{
-            Architecture   = 'x64'
-            PatchName      = 'crossfade_enabled.enable_list_player=false'
-            FunctionRva    = [int64]$range[0]
-            PatchOffset    = [int64]$offset
-            OriginalBytes  = $originalBytes
-            PatchedBytes   = $patchedBytes
-            State          = $state
-            AnchorRefCount = $anchorRefs.Count
-        }
-    }
-    if ($candidates.Count -ne 1) { throw "Expected one x64 ListPlayer boolean reader, found $($candidates.Count)" }
-    return @($candidates.Values)[0]
-}
-
-function Find-Arm64ListPlayerBinaryPatchLocations {
-    param([byte[]]$Bytes, [object]$PeInfo)
-
-    $context = Get-BinaryPatchContext -PeInfo $PeInfo
-    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'enable_list_player' -IncludeReusedPages)
-    $ownerBytes = [Text.Encoding]::ASCII.GetBytes("core-list-player`0")
-    $patchedBytes = Convert-HexStringToBytes '00 00 80 52'
-    $coveredRefs = @{}
-    $candidates = @{}
-    foreach ($reference in $anchorRefs) {
-        if ($coveredRefs.ContainsKey($reference)) { continue }
-        $refRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $reference
-        $range = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $refRva
-        if ($range.Length -ne 2 -or $refRva + 0x44 -gt $range[1]) { continue }
-        $reusedKeyPage = ((Read-Arm64Instruction $Bytes $reference) -band [uint32]0xFFC0001FL) -eq [uint32]0x91000000L
-        $keyAddOffset = if ($reusedKeyPage) { $reference } else { $reference + 4 }
-        $keyAdd = Read-Arm64Instruction $Bytes $keyAddOffset
-        if (($keyAdd -band 31) -ne 0) { continue }
-
-        foreach ($distance in 0x0C, 0x10, 0x14) {
-            $ownerRef = $keyAddOffset + $distance
-            $pageOffset = $ownerRef
-            $ownerAddOffset = $ownerRef + 4
-            $reusedOwnerPage = $anchorRefs -contains ($ownerRef + 8)
-            if ($reusedOwnerPage -or $reusedKeyPage) {
-                $pageOffset = [BinaryScannerV5]::FindArm64ListPlayerOwnerPage($Bytes, ($reference - ($refRva - $range[0])), $ownerRef)
-                if ($pageOffset -lt 0) { continue }
-                $ownerAddOffset = $ownerRef
-            }
-            $ownerRva = Get-InlineSettingStringRva $Bytes $pageOffset ($refRva + $pageOffset - $reference) ARM64
-            if ($null -eq $ownerRva) { continue }
-            $ownerPage = Read-Arm64Instruction $Bytes $pageOffset
-            $ownerAdd = Read-Arm64Instruction $Bytes $ownerAddOffset
-            $ownerOffset = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $ownerRva
-            if ($null -eq $ownerOffset -or -not [BinaryScannerV5]::MatchBytes($Bytes, $ownerOffset, $ownerBytes)) { continue }
-            $saveLength = Read-Arm64Instruction -Bytes $Bytes -Offset ($ownerRef - 4)
-            $lengthRegister = $saveLength -band 31
-            if (($saveLength -band [uint32]0xFFFFFFE0L) -ne [uint32]0xAA0003E0L -or
-                $lengthRegister -lt 19 -or $lengthRegister -gt 28) { continue }
-            $keyLengthTarget = Get-InlineSettingCallTarget $Bytes ($ownerRef - 8) ($refRva + $ownerRef - $reference - 8) ARM64
-            $ownerLengthTarget = Get-InlineSettingCallTarget $Bytes ($ownerAddOffset + 4) ($refRva + $ownerAddOffset + 4 - $reference) ARM64
-            if ($null -eq $keyLengthTarget -or $keyLengthTarget -ne $ownerLengthTarget) { continue }
-
-            $setupOffset = $ownerAddOffset + 8
-            $setup = Read-Arm64Instruction $Bytes $setupOffset -Count 8
-            $reloadRef = $null
-            $reloadedPage = $null
-            $reloadAfterResolver = $anchorRefs -contains ($setupOffset + 8)
-            # Decode the argument order before checking the same six call arguments
-            if ($reusedOwnerPage -or $reloadAfterResolver) {
-                if ($reusedOwnerPage) {
-                    $reloadRef = $setupOffset
-                    $keyArg, $ownerLength, $resolver = $setup[1..3]
-                }
-                else {
-                    $reloadRef = $setupOffset + 8
-                    $ownerLength, $resolver = $setup[0..1]
-                    $keyArg = $setup[3]
-                }
-                $default, $keyLength, $ownerArg = $setup[4..6]
-                $patchOffset = $setupOffset + 28
-            }
-            elseif ($reusedKeyPage -or $setup[0] -eq [uint32]0xAA0003E2L) {
-                if ((($keyAdd -shr 5) -band 31) -notin (19..28)) { continue }
-                $ownerLength, $resolver, $default, $keyLength, $keyArg, $ownerArg = $setup[0..5]
-                if ($reusedKeyPage -and $setup[0] -eq 0x52800005) { $default, $ownerLength, $resolver = $setup[0..2] }
-                $patchOffset = $setupOffset + 24
-            }
-            else {
-                $reloadRef = $setupOffset
-                $keyArg, $reloadedPage, $ownerArg, $ownerLength, $default, $keyLength, $resolver = $setup[1..7]
-                if ($reloadedPage -ne $ownerPage) { continue }
-                $patchOffset = $setupOffset + 32
-            }
-            if ($null -eq $reloadedPage -and ($ownerPage -band 31) -notin (19..28)) { continue }
-            if ($null -ne $reloadRef -and $anchorRefs -notcontains $reloadRef) { continue }
-            if ($keyArg -ne ($keyAdd -bor 3) -or $ownerArg -ne ($ownerAdd -bor 1) -or
-                $default -ne [uint32]0x52800005L -or $ownerLength -ne [uint32]0xAA0003E2L -or
-                $keyLength -ne ([uint32]0xAA0003E4L -bor ($lengthRegister -shl 16))) { continue }
-            $resolverMove = ($resolver -band [uint32]0xFFE0FFFFL) -eq [uint32]0xAA0003E0L
-            $resolverLoad = ($resolver -band [uint32]0xFFFFFC1FL) -eq [uint32]0xF9400000L
-            if (-not $resolverMove -and -not $resolverLoad) { continue }
-            $patchRva = $refRva + $patchOffset - $reference
-            if ($patchRva + 12 -gt $range[1]) { continue }
-            $instruction, $next, $afterNext = Read-Arm64Instruction $Bytes $patchOffset -Count 3
-            $usesBool = ($next -band [uint32]0xFFFFFFE0L) -eq [uint32]0x2A0003E0L -or
-                ($next -band [uint32]0xFFFFFFE0L) -eq [uint32]0x53001C00L -or
-                ($next -band [uint32]0xFFF8001FL) -eq [uint32]0x36000000L -or
-                (($next -band [uint32]0xFFC0001FL) -eq [uint32]0xF9400008L -and
-                    ($afterNext -band [uint32]0xFFFFFFE0L) -eq [uint32]0x53001C00L)
-            if ($reusedOwnerPage -or $reusedKeyPage) {
-                # The batched reader stores W0 in the settings snapshot
-                $storeResult = [uint32]0x39004BA0L
-                $usesBool = $next -eq $storeResult -or ($afterNext -eq $storeResult -and
-                    ($next -band [uint32]0xFFFFFC00L) -eq [uint32]0xF9400000L -and ($next -band 31) -in (19..28))
-                if (-not $usesBool) { continue }
-            }
-            if ($reloadAfterResolver -and $usesBool) { continue }
-            $originalBytes = $null
-            if ($instruction -eq [uint32]0x52800000L -and $usesBool) {
-                $state = 'Patched'
-            }
-            elseif (($instruction -band [uint32]0xFC000000L) -eq [uint32]0x94000000L) {
-                $targetRva = Get-Arm64BranchTargetRva -Instruction $instruction -InstructionRva $patchRva -Kind BL
-                if (-not (Test-InlineSettingAccessor $Bytes $PeInfo $context $targetRva -LegacyListPlayer -Registration:(-not $usesBool))) { continue }
-                $state = 'Original'
-                $originalBytes = [BitConverter]::GetBytes([uint32]$instruction)
-            }
-            else { continue }
-            $coveredRefs[$reference] = $true
-            if ($null -ne $reloadRef) { $coveredRefs[$reloadRef] = $true }
-            if (-not $usesBool) { continue }
-            $candidates[$patchOffset] = [PSCustomObject]@{
-                Architecture   = 'ARM64'
-                PatchName      = 'crossfade_enabled.enable_list_player=false'
-                FunctionRva    = [int64]$range[0]
-                PatchOffset    = [int64]$patchOffset
-                OriginalBytes  = $originalBytes
-                PatchedBytes   = $patchedBytes
-                State          = $state
-                AnchorRefCount = $anchorRefs.Count
-            }
-        }
-    }
-    if ($candidates.Count -eq 0 -or $coveredRefs.Count -ne $anchorRefs.Count) {
-        throw "Unrecognized ARM64 ListPlayer readers: $($coveredRefs.Count)/$($anchorRefs.Count) references resolved"
-    }
-    return $candidates.Values
+    return [BinaryScanner]::FindXrefArm64($Bytes, $anchor.Rva, $text.VirtualAddress, $text.RawPtr, $text.RawSize)
 }
 
 function Get-InlineSettingCallTarget {
@@ -5272,283 +4786,295 @@ function Get-InlineSettingStringRva {
     return ($Rva -band -4096L) + ((ConvertFrom-Arm64SignedImmediate $immediate 21) * 4096) + (($add -shr 10) -band 0xFFF)
 }
 
-function Get-InlineSettingPatterns {
-    param([string]$Architecture, [bool]$Crossfade)
+function Get-SettingPairPattern($First, $Second) {
+    "(?:$First $Second|$Second $First)"
+}
+
+function Get-PlaybackSettingPatterns {
+    param([string]$Architecture, [string]$Path)
 
     if ($Architecture -eq 'ARM64') {
-        $default = if ($Crossfade) { '25008052' } else { '05008052' }
+        $default = if ($Path -eq 'Equalizer') { '05008052' } else { '25008052' }
         $load = '.{6}[9BDF]0 [02468ACE]0.{4}91'
-        "^$load (?<KeyLen>.{6}9[4-7]) .{8} (?<Owner>$load) (?<OwnerLen>.{6}9[4-7]) " +
-            "E20300AA $default .{8} (?<Reload>.{16}) (?<ReloadOwner>.{16}) .{8}"
+        $keys = "^$load (?:7B0[23]40F9)? (?<KeyLen>.{6}9[4-7]) .{8} (?<Owner>$load) (?<OwnerLen>.{6}9[4-7]) "
+        # The key goes into X3 and the owner into X1 in either load order
+        $key = '(?<Reload>.{8}[02468ACE]3.{6})'
+        $reload = Get-SettingPairPattern $key '(?<ReloadOwner>.{16})'
+        $arguments = (Get-SettingPairPattern 'E20300AA' $default) + ' E403..AA'
+        "$keys $(Get-SettingPairPattern $reload $arguments) E003..AA"
+        if ($Path -eq 'Legacy') {
+            # Early builds reuse the owner's ADRP and only repeat the ADD
+            "$keys $key E20300AA E0031BAA 25008052 E40319AA 01.{4}91 (?=.{8}F903002A)"
+        }
         return
     }
 
-    # Each capture starts at the instruction or stack displacement used by the caller
-    $default = if ($Crossfade) { '41B101' } else { '45 (?:31|33) C9' }
     $keyLen = '(?<KeyLen>E8 .{8})'
     $ownerLen = '(?<OwnerLen>E8 .{8})'
+    $saveLen = '48(?:8BD8|89C3)'
+    if ($Path -eq 'Legacy') {
+        # Both players use the same getter before x64 inlines the setting reads
+        "^488D2D .{8} 488BCD $keyLen (?<Owner>488D35 .{8}) $saveLen 488BCE $ownerLen " +
+            '41B101 48896C2420 4C8D442420 48895C2428 488D542430 4889742430 488BCF 4889442438 (?=.{10}488B5C2450)'
+        return
+    }
+
+    $default = if ($Path -eq 'Equalizer') { '45 (?:31|33) C9' } else { '41B101' }
+    if ($Path -eq 'ListPlayer') { $default = Get-SettingPairPattern '(?:(?:4[04])?88[4-7][4C]24..){1,3}' $default }
     $rcx = '488D0D .{8}'
     # Decode MOV RCX independently of the frame used for the string views
     $resolver = '4[89]8B (?: C[8-F] | 0[89ABEF] | 0C24 | (?:4[89ABDEF]|4C24).. | (?:8[89ABDEF]|8C24).{8} )'
     foreach ($frame in 'rbp', 'rsp') {
         if ($frame -eq 'rbp') { $ax, $cx, $dx, $bx = '45', '4D', '55', '5D' }
         else { $ax, $cx, $dx, $bx = '4424', '4C24', '5424', '5C24' }
-        "^$rcx $keyLen 488BD8 (?<Owner>$rcx) $ownerLen (?<Reload>$rcx) " +
+        $views = Get-SettingPairPattern "4C8D$ax \k<KeySlot>" "488D$dx \k<OwnerSlot>"
+        "^$rcx $keyLen $saveLen (?<Owner>$rcx) $ownerLen (?<Reload>$rcx) " +
             "4889$cx (?<KeySlot>..) 4889$bx (?<KeySize>..) (?<ReloadOwner>$rcx) " +
-            "4889$cx (?<OwnerSlot>..) 4889$ax (?<OwnerSize>..) $default " +
-            "4C8D$ax \k<KeySlot> 488D$dx \k<OwnerSlot> $resolver"
+            "4889$cx (?<OwnerSlot>..) 4889$ax (?<OwnerSize>..) $default $views $resolver"
     }
 }
 
 function Find-PlaybackSettingCall {
-    param([byte[]]$Bytes, $PeInfo, $Context, [string]$Key, [int64[]]$Within)
+    param([byte[]]$Bytes, $PeInfo, $Context, [string]$Path, [int[]]$Loads, $Equalizer, [byte[]]$PatchedBytes)
 
     $arch = $PeInfo.Architecture
     $bias = $Context.Text.VirtualAddress - $Context.Text.RawPtr
-    $refs = @(Get-SettingKeyReferences $Bytes $PeInfo $Context $Key)
-    # Playback setup loads the key for its length and again for the setting call
-    $loads = @($refs | Where-Object { !$Within -or ($_ + $bias -ge $Within[0] -and $_ + $bias -lt $Within[1]) })
-    if ($loads.Count -ne 2) { throw "Expected a load and reload for $Key in playback setup" }
-    $ref = $loads[0]
-    $rva = $ref + $bias
-    $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $Context $rva
-    if ($range.Length -ne 2 -or ($Within -and $range[0] -ne $Within[0])) { throw "Invalid function range for $Key" }
-
+    $end = $Context.Text.VirtualAddress + $Context.Text.RawSize
     $callSize = if ($arch -eq 'x64') { 5 } else { 4 }
-    $length = [Math]::Min(96L, $range[1] - $rva)
-    $hex = [BitConverter]::ToString($Bytes, $ref, $length).Replace('-', '')
     $ownerBytes = [Text.Encoding]::ASCII.GetBytes("core-playback-setup`0")
-    foreach ($pattern in (Get-InlineSettingPatterns $arch ($Key -eq 'crossfade_enabled'))) {
-        $regex = [regex]::new($pattern, 'IgnorePatternWhitespace')
+    $regex = [regex]::new(((Get-PlaybackSettingPatterns $arch $Path) -join '|'), 'IgnorePatternWhitespace')
+    $found = $null
+    foreach ($ref in $Loads) {
+        $rva = $ref + $bias
+        # Only ContextPlayer reads Crossfade in the equalizer setup function
+        if ($Equalizer -and (($rva -ge $Equalizer.Range[0] -and $rva -lt $Equalizer.Range[1]) -ne ($Path -eq 'ContextPlayer'))) { continue }
+        $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $Context $rva
+        if ($range.Length -ne 2) { continue }
+        $length = [Math]::Min(104L, $range[1] - $rva)
+        $hex = [BitConverter]::ToString($Bytes, $ref, $length).Replace('-', '')
         $match = $regex.Match($hex)
         if (!$match.Success) { continue }
         $at = @{}
         foreach ($name in $regex.GetGroupNames()) {
-            $at[$name] = [int]($ref + $match.Groups[$name].Index / 2)
+            if ($match.Groups[$name].Success) { $at[$name] = [int]($ref + $match.Groups[$name].Index / 2) }
         }
         $call = [int]($ref + $match.Length / 2)
-        if ($at.Reload -ne $loads[1] -or $call + $bias + $callSize -gt $range[1]) { continue }
+        if (($at.Reload -and $at.Reload -notin $Loads) -or $call + $bias + $callSize -gt $range[1]) { continue }
         $ownerRva = Get-InlineSettingStringRva $Bytes $at.Owner ($bias + $at.Owner) $arch
-        if ($null -eq $ownerRva -or $ownerRva -ne (Get-InlineSettingStringRva $Bytes $at.ReloadOwner ($bias + $at.ReloadOwner) $arch 1)) { continue }
+        if ($null -eq $ownerRva -or
+            ($at.ReloadOwner -and $ownerRva -ne (Get-InlineSettingStringRva $Bytes $at.ReloadOwner ($bias + $at.ReloadOwner) $arch 1))) { continue }
         $ownerOffset = Get-PEOffsetFromRva $PeInfo.Sections $ownerRva
-        if ($null -eq $ownerOffset -or ![BinaryScannerV5]::MatchBytes($Bytes, $ownerOffset, $ownerBytes)) { continue }
-        if ($arch -eq 'x64') {
+        if ($null -eq $ownerOffset -or ![BinaryScanner]::MatchBytes($Bytes, $ownerOffset, $ownerBytes)) { continue }
+        if ($at.KeySlot) {
             # Bias signed disp8 values before comparing the two pointer-length pairs
             $keySlot = $Bytes[$at.KeySlot] -bxor 0x80
             $ownerSlot = $Bytes[$at.OwnerSlot] -bxor 0x80
             if (($Bytes[$at.KeySize] -bxor 0x80) -ne $keySlot + 8 -or ($Bytes[$at.OwnerSize] -bxor 0x80) -ne $ownerSlot + 8 -or
                 [Math]::Abs($keySlot - $ownerSlot) -lt 16) { continue }
         }
-        elseif (((Read-Arm64Instruction $Bytes ($at.Reload + 4)) -band 31) -ne 3) { continue }
+        elseif ($arch -eq 'ARM64' -and !$at.ReloadOwner -and
+            (Read-Arm64Instruction $Bytes ($call - 4)) -ne ((Read-Arm64Instruction $Bytes ($at.Owner + 4)) -bor 1)) { continue }
         $strlen = Get-InlineSettingCallTarget $Bytes $at.KeyLen ($bias + $at.KeyLen) $arch
-        if ($null -eq $strlen -or $strlen -lt $Context.Text.VirtualAddress -or $strlen -ge $Context.Text.VirtualAddress + $Context.Text.RawSize -or
+        if ($null -eq $strlen -or $strlen -lt $Context.Text.VirtualAddress -or $strlen -ge $end -or
             $strlen -ne (Get-InlineSettingCallTarget $Bytes $at.OwnerLen ($bias + $at.OwnerLen) $arch)) { continue }
-        return @{
-            Range = $range
-            AnchorRefCount = $refs.Count
-            Offset = $call
-            TargetRva = Get-InlineSettingCallTarget $Bytes $call ($bias + $call) $arch
-        }
+        $target = Get-InlineSettingCallTarget $Bytes $call ($bias + $call) $arch
+        $patched = $PatchedBytes -and [BinaryScanner]::MatchBytes($Bytes, $call, $PatchedBytes)
+        if (!$patched -and ($null -eq $target -or $target -lt $Context.Text.VirtualAddress -or $target -ge $end -or
+            ($Equalizer -and $target -ne $Equalizer.TargetRva) -or
+            ($Path -eq 'Equalizer' -and !(Test-InlineSettingAccessor $Bytes $PeInfo $Context $target)))) { continue }
+        if ($found) { throw "Ambiguous $arch playback setting for $Path" }
+        $found = @{ Range = $range; Offset = $call; TargetRva = $target; Patched = $patched }
     }
-    throw "Unrecognized $arch playback setting $Key"
+    if (!$found) { throw "Unrecognized $arch playback setting for $Path" }
+    return $found
 }
 
 function Test-InlineSettingAccessor {
-    param([byte[]]$Bytes, $PeInfo, $Context, [int64]$TargetRva, [switch]$Registration, [switch]$LegacyListPlayer)
+    param([byte[]]$Bytes, $PeInfo, $Context, [int64]$TargetRva)
 
     $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $Context $TargetRva
     if ($range.Length -ne 2 -or $range[0] -ne $TargetRva) { return $false }
     $start = Get-PEOffsetFromRva $PeInfo.Sections $TargetRva
     if ($null -eq $start) { return $false }
-    if ($Registration) { $hex = '13 41 40 F9 F4 03 05 2A' }
-    elseif ($PeInfo.Architecture -eq 'x64') { $hex = 'FF D3 80 78 01 00 74 03 44 8A 30' }
-    else { $hex = '80 02 3F D6 08 04 40 39 48 00 00 34 13 00 40 39' }
-    $pattern = Convert-HexStringToBytes $hex
-    $length = $range[1] - $TargetRva
-    $offset = [BinaryScannerV5]::FindBytes($Bytes, $pattern, $start, $length)
-    if ($offset -lt 0) { return $false }
-    if ($LegacyListPlayer -and -not $Registration) {
-        $returnBool = Convert-HexStringToBytes 'E0 03 13 2A FF 43 01 91'
-        return [BinaryScannerV5]::FindBytes($Bytes, $returnBool, $start, $length) -gt $offset
-    }
-    return $true
+    # Allow nonvolatile call and result registers while keeping the optional boolean read intact
+    $pattern = if ($PeInfo.Architecture -eq 'x64') { '(?x) ^(?:..)*? FF D[3567] 80 78 01 00 74 03 44 8A [23][08]' }
+    else { '(?x) ^(?:.{8})*? (?:[68ACE]002|[02468]003) 3F D6 08 04 40 39 48 00 00 34 1[3-9A-C] 00 40 39' }
+    return [BitConverter]::ToString($Bytes, $start, ($range[1] - $TargetRva)).Replace('-', '') -cmatch $pattern
 }
 
-function Find-InlineCrossfadePatchLocation {
-    param([byte[]]$Bytes, $PeInfo)
+function Find-CrossfadeSettingPatchLocations {
+    param([byte[]]$Bytes, $PeInfo, [string[]]$Paths)
 
     $context = Get-BinaryPatchContext $PeInfo
-    $eq = Find-PlaybackSettingCall $Bytes $PeInfo $context 'use_playback_settings_equalizer'
-    if ($null -eq $eq.TargetRva -or !(Test-InlineSettingAccessor $Bytes $PeInfo $context $eq.TargetRva)) {
-        throw 'Unrecognized equalizer setting reader'
+    $refs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'crossfade_enabled')
+    $eq = $null
+    if ($Paths -notcontains 'Legacy') {
+        $eqRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'use_playback_settings_equalizer')
+        $eq = Find-PlaybackSettingCall $Bytes $PeInfo $context Equalizer $eqRefs
     }
 
-    # Both settings must use the same boolean accessor in the same function
-    $fade = Find-PlaybackSettingCall $Bytes $PeInfo $context 'crossfade_enabled' $eq.Range
     $hex = if ($PeInfo.Architecture -eq 'x64') { 'B0 01 90 90 90' } else { '20 00 80 52' }
     $patchedBytes = Convert-HexStringToBytes $hex
-    $patched = [BinaryScannerV5]::MatchBytes($Bytes, $fade.Offset, $patchedBytes)
-    if (!$patched -and $fade.TargetRva -ne $eq.TargetRva) { throw 'Unrecognized playback crossfade reader' }
-    [pscustomobject]@{
-        Architecture = $PeInfo.Architecture
-        FunctionRva = $fade.Range[0]
-        AnchorRefCount = $fade.AnchorRefCount
-        PatchOffset = $fade.Offset
-        OriginalBytes = [byte[]]$Bytes[$fade.Offset..($fade.Offset + $patchedBytes.Length - 1)]
-        PatchedBytes = $patchedBytes
-        State = if ($patched) { 'Patched' } else { 'Original' }
+    foreach ($path in $Paths) {
+        $fade = Find-PlaybackSettingCall $Bytes $PeInfo $context $path $refs $eq $patchedBytes
+        [pscustomobject]@{
+            Architecture = $PeInfo.Architecture
+            FunctionRva = $fade.Range[0]
+            AnchorRefCount = $refs.Count
+            PatchOffset = $fade.Offset
+            OriginalBytes = [byte[]]$Bytes[$fade.Offset..($fade.Offset + $patchedBytes.Length - 1)]
+            PatchedBytes = $patchedBytes
+            State = if ($fade.Patched) { 'Patched' } else { 'Original' }
+        }
     }
 }
 
-function Find-QueueCrossfadePatchLocation {
+function Find-CrossfadeCutoffPatchLocation {
     param([byte[]]$Bytes, $PeInfo)
 
+    # Keep the original track endpoint while Spotify builds both fade curves
     $context = Get-BinaryPatchContext $PeInfo
     $text = $context.Text
-    $bias = $text.VirtualAddress - $text.RawPtr
-    $limit = $text.RawPtr + $text.RawSize
     $arm = $PeInfo.Architecture -eq 'ARM64'
+    # Match the flag writes independently of field offsets and ARM64 store order
+    $prefix = if ($arm) { '48 40 80 52 00 00 00 00 00 00 00 00 00 00 00 14 48 20 80 52' }
+    else { 'EB 09 66 C7 00 00 00 00 00 02 01' }
+    $prefix = Convert-HexStringToBytes $prefix
+    $end = $text.RawPtr + $text.RawSize
+    $start = [BinaryScanner]::FindMaskedBytes($Bytes, $prefix, $prefix, $text.RawPtr, $text.RawSize)
+    if ($start -lt 0 -or [BinaryScanner]::FindMaskedBytes($Bytes, $prefix, $prefix, ($start + 1), ($end - $start - 1)) -ge 0) {
+        throw 'Expected one crossfade cutoff sequence'
+    }
+    $at = $start + $prefix.Length
+    if ($arm) {
+        # Derive the paired STR and STRB from the halfword flag store
+        $flags = Read-Arm64Instruction $Bytes $at
+        if ((Read-PEUInt32 $Bytes ($start + 12)) -eq 0x14000003 -and ($flags -band 0xFFF00C1FL) -eq 0x78000008) {
+            $state = (($flags -shr 12) -band 0xFF) - 1
+            $registers = $flags -band 0x3FF
+            $at += 8
+        }
+        elseif ([BinaryScanner]::MatchBytes($Bytes, ($start + 12), (Convert-HexStringToBytes '04 00 00 14 48 20 80 52 31 25 80 D2 C8 6A 31 78'))) {
+            $state = 0x128
+            $registers = 0x2C8
+            $at += 12
+        }
+        else { throw 'Invalid crossfade flags' }
+        if ($state % 8 -or ((Read-Arm64Instruction $Bytes ($at - 4)) -band 0xFFFFFC1FL) -ne 0xF9400008L) { throw 'Invalid crossfade load' }
+        $store = [BitConverter]::GetBytes([uint32](0xF9000000L -bor $registers -bor (($state + 8) -shl 7)))
+        $suffix = [byte[]](3, 0, 0, 0x14, 0x48, 0, 0x80, 0x52) + [BitConverter]::GetBytes([uint32](0x39000000 -bor $registers -bor ($state -shl 10)))
+        $nop = Convert-HexStringToBytes '1F 20 03 D5'
+    }
+    else {
+        # The two mode flags sit one byte after the state and seven bytes before the cutoff
+        $state = [BitConverter]::ToInt32($Bytes, $start + 5) - 1
+        if ($state -lt 0 -or $state % 8) { throw 'Invalid crossfade flags' }
+        $field = [BitConverter]::GetBytes([int]$state)
+        $base = $Bytes[$start + 4]
+        if ($base -eq 0x87 -and [BinaryScanner]::MatchBytes($Bytes, $at, [byte[]](0x48, 0x8B, 6))) {
+            $at += 3
+            $suffix = [byte[]](0xEB, 7, 0xC6, 0x87) + $field + 2
+        }
+        elseif ($base -eq 0x85 -and [BinaryScanner]::MatchBytes($Bytes, $at, [byte[]](0x48, 0x8B, 7))) {
+            $at += 3
+            $suffix = [byte[]](0xEB, 7, 0x40, 0x88, 0xB5) + $field
+        }
+        elseif ($base -eq 0x85) {
+            $base = 0x9D
+            $suffix = if ($Bytes[$at + 8] -eq 7) { [byte[]](0xEB, 7, 0xC6, 0x85) + $field + 2 }
+            else { [byte[]](0xEB, 11, 0xB8, 2, 0, 0, 0, 0x88, 0x85) + $field }
+        }
+        else { throw 'Invalid crossfade storage' }
+        $store = [byte[]](0x48, 0x89, $base) + [BitConverter]::GetBytes([int]($state + 8))
+        $nop = [byte[]](0x90) * 7
+    }
+    $rva = $text.VirtualAddress + $start - $text.RawPtr
+    $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $context $rva
+    if (($arm -and $rva % 4) -or $range.Length -ne 2 -or $rva + $at - $start + $store.Length + $suffix.Length -gt $range[1] -or
+        ![BinaryScanner]::MatchBytes($Bytes, ($at + $store.Length), $suffix)) { throw 'Invalid crossfade cutoff sequence' }
+    [pscustomobject]@{
+        Architecture = $PeInfo.Architecture
+        CutoffRva = $range[0]
+        PatchOffset = $at
+        OriginalBytes = [byte[]]$store
+        PatchedBytes = $nop
+        State = if ([BinaryScanner]::MatchBytes($Bytes, $at, $nop)) { 'Patched' } else { 'Original' }
+    }
+}
+
+function Find-MusicAdsInserterPatchLocation {
+    param([byte[]]$Bytes, $PeInfo)
+
+    $text = $PeInfo.CodeSection
+    $data = $PeInfo.Sections | Where-Object Name -eq '.rdata'
+    $reloc = $PeInfo.Sections | Where-Object Name -eq '.reloc'
+    $end = $data.RawPtr + $data.RawSize
     if ($PeInfo.Architecture -notin 'x64', 'ARM64' -or $PeInfo.Sections.Name -contains '.sxcfade' -or
-        $text.Name -ne '.text' -or !($text.Characteristics -band 0x20000000) -or $limit -gt $Bytes.Length) { throw 'Unsupported ListPlayer image' }
+        $text.Name -ne '.text' -or !($text.Characteristics -band 0x20000000) -or $text.RawPtr + $text.RawSize -gt $Bytes.Length -or
+        !$data -or $data.RawPtr % 8 -or $data.RawPtr -lt $text.RawPtr + $text.RawSize -or $end -gt $Bytes.Length -or
+        !$reloc -or $reloc.RawPtr + $reloc.RawSize -gt $Bytes.Length) { throw 'Unsupported ListPlayer image' }
 
-    function Find-QueueCode($Name, $X64, $Arm64) {
-        $patterns = if ($arm) { $Arm64 } else { $X64 }
-        $at = -1
-        foreach ($hex in $patterns) {
-            $pairs = ($hex.Replace(' ', '') -replace '..', '$0 ').Trim()
-            [byte[]]$pattern = Convert-HexStringToBytes ($pairs.Replace('??', '00'))
-            [byte[]]$mask = ($pairs -split ' ').ForEach({ $_ -ne '??' })
-            $hit = [BinaryScannerV5]::FindMaskedBytes($Bytes, $pattern, $mask, $text.RawPtr, $text.RawSize)
-            if ($hit -lt 0) { continue }
-            if ($at -ge 0 -or ($arm -and $hit % 4) -or
-                [BinaryScannerV5]::FindMaskedBytes($Bytes, $pattern, $mask, $hit + 1, $limit - $hit - 1) -ge 0) {
-                throw "Ambiguous ListPlayer $Name signature"
-            }
-            $at, $size = $hit, $pattern.Length
+    $arm = $PeInfo.Architecture -eq 'ARM64'
+    $stage = Convert-HexStringToBytes $(if ($arm) { '40 01 80 52 C0 03 5F D6' } else { 'B8 0A 00 00 00 C3' })
+    $getter = Convert-HexStringToBytes $(if ($arm) { '00 40 40 39 C0 03 5F D6' } else { '8A 41 10 C3' })
+    $zero = Convert-HexStringToBytes $(if ($arm) { '00 00 80 52 C0 03 5F D6' } else { '32 C0 C3' })
+    $code = $PeInfo.ImageBase + $text.VirtualAddress
+    $limit = $code + $text.RawSize
+
+    # The ad: prefix can sit between or after the two tables sharing the stage 10 ID method
+    $prefix = [Text.Encoding]::ASCII.GetBytes("ad:`0")
+    $at = -1
+    $cursor = $data.RawPtr
+    while (($anchor = [BinaryScanner]::FindBytes($Bytes, $prefix, $cursor, ($end - $cursor))) -ge 0) {
+        $cursor = $anchor + $prefix.Length
+        $start = [Math]::Max($data.RawPtr, ($anchor -band -8L) - 0x400)
+        $stop = [Math]::Min($end, $anchor + 0x400)
+        for ($slot = $start + 40; $slot + 8 -le $stop; $slot += 8) {
+            $id = [BitConverter]::ToInt64($Bytes, ($slot - 8))
+            if ($id -lt $code -or $id + $stage.Length -gt $limit -or ($arm -and $id % 4)) { continue }
+            if (![BinaryScanner]::MatchBytes($Bytes, ($text.RawPtr + $id - $code), $stage)) { continue }
+            $peer = [BinaryScanner]::FindBytes($Bytes, [BitConverter]::GetBytes($id), $start, ($slot - $start - 32))
+            if ($peer -lt 0 -or $peer % 8) { continue }
+            if ($at -ge 0 -and $at -ne $slot) { throw 'Ambiguous MusicAdsInserter gate' }
+            $at = $slot
         }
-        if ($at -lt 0) { throw "Missing ListPlayer $Name signature" }
-        $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $context ($at + $bias)
-        if ($range.Length -ne 2 -or $range[1] -lt $at + $bias + $size -or $range[1] -gt $limit + $bias) {
-            throw "Invalid $Name function range"
-        }
-        @{ At = $at; Start = $range[0] - $bias; End = $range[1] - $bias }
     }
+    if ($at -lt 0) { throw 'MusicAdsInserter gate was not found' }
 
-    $loop = Find-QueueCode queue '4C896C2420 4C8BCF 4C8BC6 498BD7 498BCE E8' 'E40315AA E30314AA E20317AA E10313AA E00319AA'
-    $caller = Find-QueueCode caller '4C8BC0 4C8BCE 488D95???????? 488BCF FFD3 488BD0' 'E20300AA E3031BAA ??????91 E003??AA C0023FD6 E10300AA'
-    $task = Find-QueueCode task '488D8D???????? E8???????? 498BBE???????? 488B07 488B98????0000 4C897424?? 4C897424' '9F????39 80????91 ???????? ??????F9 ????40F9 ????40F9 934F??A9 050280D2'
-    $reader = (Find-QueueCode reader '488B8B???????? 488B01 FF5018 3A83' '60????F9 080040F9 08??40F9 00013FD6 ??0300AA 88????39 ??????34 ??????39').At
-    $fields = Find-QueueCode context '4C8D45?? E8???????? 90 0F1087???????? F30F7F86????????' (
-        '1F2003D5 A2430091 C1????91 E0????91 ???????? 1F2003D5 D0????3D F0????3D',
-        '1F2003D5 A2430091 C1????91 E0????91 ???????? 1F2003D5 C9????91 E8????91 3001C03D 1001803D')
-    $settings = Find-QueueCode settings '80B9AA00000000 488BD9 40B701' '68AA4239 68000035 7FA20339'
-    if ($settings.At - $settings.Start -ne $(if ($arm) { 20 } else { 17 })) { throw 'Unexpected settings function entry' }
-    $duration = (Find-QueueCode duration '488B4708 488B?? ??39??30 7504 32DB EB0D BBFF000000' '??0640F9 291940F9 080140F9 3F0108EB 29008052').Start
-    $transition = (Find-QueueCode transition '33D2 488BD9 3891B0010000 0F85' 'F40300AA 88C24639 88050035 10E4004F').Start
-    $curve = (Find-QueueCode curve '8B0B B8FFFFFFFF 03C6 A9FDFFFFFF 7542' 'AA0240B9 68060051 1F791E72 29008052 21010054 BF1300B9').Start
-    $next = (Find-QueueCode next '488BD9 4881C140010000 E8???????? 4885C0 7506 4883C420 5B C3' 'F30300AA 60020591 ???????? 800000B4 E10300AA E00313AA').Start
-
-    # Read the slider on a copy and leave the incoming fade and track endpoint to Spotify
-    if ($arm) {
-        $code = [Convert]::FromBase64String('FQsAtPQDH6q/FwD5qAdA+QkFABDKBACYCAEJyx8BCuthBwBUqGNA+QgBQPkIBwC0/wME0eADAJEIQQCRCUAAkaoAgFIABcGsIAWBrEoFAHGh//9UKACAUuirAjkAAAAA6StOqf8DBJEoBQDRC9yF0h8BC+tKAUCSSjGfmugGQPmpKwOpsA/APRABgD0KBAA2CoEBkaujAJGqLwGpCgEAkSn5f9OqJwKpGQAAFAAAAAAgAIBSqMJLOR8NAHEBAQBUqCJIOakSSjkoAShqgAAAVKBDAJHhAxWqAAAAAKjjQDmg4wA5CAEAKugBADWAYgGRAAAAAEIAgFKCRgQ5gMIGkaHDAJEAAAAADQAAFOEDFargAxOqAAAAAPgDAKqoF0D5iPz/tQ==')
-        $targets = @{ 92 = $settings.Start; 216 = $duration; 240 = $transition; 260 = $curve; 276 = $next }
-        $returnField, $returnAt, $frame, $tail = 172, ($caller.At + 20), 76, 60
-        $helpers = @{ 284 = $next }
-        $calls = -24,72,128,148,180,224,256,272,284,312,336
-        $expected = 'bNO2uyXm237QYVdoThrDM3HqbX5fUesqBQT/uTsUMpk=','0cpHhsPGb6Az4gX4YcpNa8bUsKPFKcj6NwRbgdvRqC8='
-        $saveTask = [byte[]](0xF3,0x03,0x00,0xAA)
-        if ($Bytes[$task.At + 21] -ne $Bytes[$reader + 9] + 8) { throw 'Unexpected player task' }
-        $field = $fields.At + 24
-        $fade = 136, $field, ($field + 4), 0x3DC002D0, 0x3D8002E0
-        if ($Bytes[$field] -eq 0xC9) {
-            # Use ADD and STP when the context field is not aligned for STR Q
-            ([byte[]](0x0B,0x01,0x00,0x91,0x69,0x29,0x00,0xA9)).CopyTo($code, 132)
-            $fade = 132, $field, ($field + 4), 0x910002C9L, 0x910002E0L
-        }
-        $operands = (40, $reader, ($task.At + 12), 0xF9400260L, 0xF9400260L), $fade,
-            (156, ($field - 56), ($field - 52), 0x910002C1L, 0x910002E0L)
+    # Reuse an existing false getter and leave the shared field reader intact
+    for ($i = $data.RawPtr; $i + 8 -le $end; $i += 8) {
+        $falseVa = [BitConverter]::ToInt64($Bytes, $i)
+        if ($falseVa -lt $code -or $falseVa + $zero.Length -gt $limit -or ($arm -and $falseVa % 4)) { continue }
+        if (![BinaryScanner]::MatchBytes($Bytes, ($text.RawPtr + $falseVa - $code), $zero)) { continue }
+        $pointer = [BitConverter]::GetBytes($falseVa)
+        $ref = [BinaryScanner]::FindBytes($Bytes, $pointer, ($i + 8), ($end - $i - 8))
+        if ($ref -ge 0 -and $ref % 8 -eq 0) { break }
     }
-    else {
-        $free = (Find-QueueCode string '488BD9 488B4918 4883F90F 7639').Start
-        $code = [Convert]::FromBase64String('6yhNhe0PhDwBAABIjQUAAAAASDlFX3VlSItFJ0iLgAAAAABIg8AQ6xeQSI1MJEjoAAAAAEyLdCRASIt0JDjrwkiWSInnMcmxFPNIpUiWxkf6AUiNTCTw6AAAAACLVQeNQv894C4AABnAIEUPDxBFB0iLTggPEYEAAAAAdQcxwIlF7+scSI1BYEirSI1F70irSI2BAAAAAEirjQQSSKsxwJfrV0iNgoQCAACAeGwDdRSKSIT20YQIdAtIjU3X6AAAAADrArABCEUPiEUPdUJIjU9Y6AAAAACwAoiHEQEAAEiNj7ABAABIjVUHRA+2wOgAAAAA6zHpCP///0yJ6kyJ+egAAAAASJNMieqDfe8AdZM=')
-        $targets = @{ 48 = $free; 88 = $settings.Start; 190 = $duration; 211 = $transition; 239 = $curve; 257 = $next }
-        $returnField, $returnAt, $frame, $tail = 14, ($caller.At + 18), 287, 55
-        $helpers = @{ 165 = $free; 264 = $next }
-        $calls = -237,-133,18,25,52,74,138,165,230,253,264,289,311
-        $expected = 'mWU5slIg8FmFhmcC+IOc3CgrRa2d12LWcuhc0YkAmRc=','I0hAZQT2v0uNkDB4hK+Foj7FBshBRBMFhVWHi9sG6aY='
-        $saveTask = [byte[]](0x4C,0x8B,0xF1)
-        $field = $fields.At + 10
-        if (![BinaryScannerV5]::MatchBytes($Bytes, $field - 72, [byte[]](0x48,0x8D,0x8E))) { throw 'Unexpected catalog field' }
-        $operands = (31, ($task.At + 15), ($reader + 3)), (119, ($field + 3), ($field + 11)), (147, ($field - 69), ($field - 62))
+    if ($i + 8 -gt $end) { throw 'Shared false getter was not found' }
+
+    $current = [BitConverter]::ToInt64($Bytes, $at)
+    if ($current -ne $falseVa -and ($current -lt $code -or $current + $getter.Length -gt $limit -or
+        ($arm -and $current % 4) -or ![BinaryScanner]::MatchBytes($Bytes, ($text.RawPtr + $current - $code), $getter))) {
+        throw 'Unknown MusicAdsInserter getter'
     }
 
-    # Cross-check both references before copying each displacement or ARM64 immediate
-    $mask = if ($arm) { 0x3FFC00 } else { 0xFFFFFFFFL }
-    foreach ($operand in $operands) {
-        $pos, $from, $other, $opcode, $peerOpcode = $operand
-        $value = Read-PEUInt32 $Bytes $from
-        $peer = Read-PEUInt32 $Bytes $other
-        if (($value -band $mask) -ne ($peer -band $mask) -or
-            ($arm -and (($value -band 0xFFC003FFL) -ne $opcode -or ($peer -band 0xFFC003E0L) -ne $peerOpcode))) {
-            throw 'Inconsistent player fields'
-        }
-        $word = (Read-PEUInt32 $code $pos) -bor ($value -band $mask)
-        [BitConverter]::GetBytes([uint32]$word).CopyTo($code, $pos)
-    }
-
-    $start = $loop.At - $code.Length
-    if ($caller.Start -ne $task.Start -or [BinaryScannerV5]::FindBytes($Bytes, $saveTask, $caller.Start, 96) -lt 0 -or
-        $start - $loop.Start -ne $frame -or $loop.At + $tail -gt $loop.End) {
-        throw 'Unexpected queue layout'
-    }
-    [BitConverter]::GetBytes([int]($returnAt - $start - $returnField - 4)).CopyTo($code, $returnField)
-    foreach ($pos in $targets.Keys) {
-        if ($arm) {
-            [byte[]]$branch = New-Arm64BranchBytes ($start + $pos) $targets[$pos]
-            $branch[3] = $branch[3] -bor 0x80 # BL
-        }
-        else { $branch = [BitConverter]::GetBytes([int]($targets[$pos] - $start - $pos - 4)) }
-        $branch.CopyTo($code, $pos)
-    }
-
-    # Verify the same virtual call in both queue functions before masking its displacement
-    $repeat = [BinaryScannerV5]::MatchBytes($Bytes, $start, $code)
-    $layout = [byte[]]$Bytes[$loop.Start..($loop.At + $tail - 1)]
-    if ($arm) {
-        $method = [byte[]]$layout[68..75]
-        $layout[69] = $layout[69] -band 3
-        $layout[70] = $layout[70] -band 0xC0
-    }
-    else {
-        $method = [byte[]]$layout[64..69]
-        [Array]::Clear($layout, 66, 2)
-    }
-    if ($repeat) { [Array]::Clear($layout, $frame, $code.Length) }
-    foreach ($pos in $calls) {
-        if ($repeat -and $pos -ge 0 -and $pos -lt $code.Length) { continue }
-        $at = $start + $pos
-        $target = Get-InlineSettingCallTarget $Bytes $at $at $PeInfo.Architecture
-        if ($target -lt $text.RawPtr -or $target -ge $limit -or ($helpers[$pos] -and $target -ne $helpers[$pos])) {
-            throw 'Unexpected queue call'
-        }
-        if ($pos -eq $calls[-2] -and [BinaryScannerV5]::FindBytes($Bytes, $method, $target, 112) -lt 0) {
-            throw 'Inconsistent queue methods'
-        }
-        [Array]::Clear($layout, $frame + $pos + [int](!$arm), 4)
-    }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { $hash = [Convert]::ToBase64String($sha.ComputeHash($layout)) }
-    finally { $sha.Dispose() }
-    if ($hash -cne $expected[[int]$repeat]) { throw 'Unrecognized ListPlayer queue code' }
+    # The loader must rebase this pointer with the rest of the vtable
+    $rva = $data.VirtualAddress + $at - $data.RawPtr
+    $page = [BitConverter]::GetBytes([uint32]($rva -band -4096L))
+    $block = [BinaryScanner]::FindBytes($Bytes, $page, $reloc.RawPtr, $reloc.RawSize)
+    if ($block -lt 0 -or $block % 4) { throw 'MusicAdsInserter relocation page not found' }
+    $size = Read-PEUInt32 $Bytes ($block + 4)
+    $entry = [BitConverter]::GetBytes([uint16](0xA000 -bor ($rva -band 0xFFF)))
+    if ($size -lt 10 -or $block + $size -gt $reloc.RawPtr + $reloc.RawSize -or
+        [BinaryScanner]::FindBytes($Bytes, $entry, ($block + 8), ($size - 8)) % 2) { throw 'Missing MusicAdsInserter DIR64 relocation' }
 
     [pscustomobject]@{
         Architecture = $PeInfo.Architecture
-        FunctionRva = $loop.Start + $bias
-        AnchorRefCount = 1
-        PatchOffset = $start
-        State = if ($repeat) { 'Patched' } else { 'Original' }
-        OriginalBytes = [byte[]]$Bytes[$start..($loop.At - 1)]
-        PatchedBytes = $code
+        VtableRva = $rva - 16
+        PatchOffset = $at
+        State = if ($current -eq $falseVa) { 'Patched' } else { 'Original' }
+        OriginalBytes = [BitConverter]::GetBytes($current)
+        PatchedBytes = $pointer
     }
 }
 
@@ -5565,28 +5091,26 @@ function Set-CrossfadeEnabledBinaryPatch {
         -PatchName 'crossfade_enabled' `
         -Locator {
             param([byte[]]$Bytes, [object]$PeInfo)
-            if ($TargetVersion -ge [version]'1.3.11') {
-                if ($TargetVersion -lt [version]'1.3.14') { Find-InlineCrossfadePatchLocation $Bytes $PeInfo }
-                return Find-QueueCrossfadePatchLocation $Bytes $PeInfo
-            }
-            $disableListPlayer = $TargetVersion -ge [version]'1.2.98'
-            switch ($PeInfo.Architecture) {
-                'x64' {
-                    Find-X64CrossfadeEnabledBinaryPatchLocation $Bytes $PeInfo
-                    if ($disableListPlayer) { Find-X64ListPlayerBinaryPatchLocation $Bytes $PeInfo }
-                }
-                'ARM64' {
-                    Find-Arm64CrossfadeEnabledBinaryPatchLocation $Bytes $PeInfo
-                    if ($disableListPlayer) { Find-Arm64ListPlayerBinaryPatchLocations $Bytes $PeInfo }
-                }
-                default { throw "Unsupported crossfade architecture $($PeInfo.Architecture)" }
-            }
+            Find-MusicAdsInserterPatchLocation $Bytes $PeInfo
+            $paths = if ($TargetVersion -ge [version]'1.3.14') { 'ListPlayer' }
+            elseif ($TargetVersion -ge [version]'1.3.11' -or
+                ($PeInfo.Architecture -eq 'ARM64' -and $TargetVersion -ge [version]'1.3.9')) { 'ContextPlayer', 'ListPlayer' }
+            else { 'Legacy' }
+            Find-CrossfadeSettingPatchLocations $Bytes $PeInfo $paths
+            Find-CrossfadeCutoffPatchLocation $Bytes $PeInfo
         } `
         -DescribeLocation {
             param([object]$Location)
-            $name = if ($Location.PatchName) { $Location.PatchName } else { 'crossfade_enabled' }
-            Write-Verbose ("{0} {1} function RVA 0x{2:X}, references {3}" -f
-                $name, $Location.Architecture, $Location.FunctionRva, $Location.AnchorRefCount)
+            if ($Location.VtableRva) {
+                Write-Verbose ("crossfade_enabled {0} MusicAdsInserter vtable RVA 0x{1:X}" -f $Location.Architecture, $Location.VtableRva)
+                return
+            }
+            if ($Location.CutoffRva) {
+                Write-Verbose ("crossfade_enabled {0} track cutoff function RVA 0x{1:X}" -f $Location.Architecture, $Location.CutoffRva)
+                return
+            }
+            Write-Verbose ("crossfade_enabled {0} function RVA 0x{1:X}, references {2}" -f
+                $Location.Architecture, $Location.FunctionRva, $Location.AnchorRefCount)
         }
 }
 
